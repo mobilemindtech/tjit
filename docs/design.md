@@ -1912,9 +1912,9 @@ Deixados para depois da 0.1, por ordem de impacto:
 
 ## 44. FFI: funções C de outras bibliotecas (fase 1)
 
-`tjit::clib NOME CAMINHOS` carrega uma biblioteca (`jtmir::dlopen`:
+`tjit::ffi::lib NOME CAMINHOS` carrega uma biblioteca (`jtmir::dlopen`:
 `dlopen`, ou `LoadLibrary` no Windows; o handle é um inteiro).
-`tjit::cfunc LIB CNOME|{CNOME TCLNOME} PARAMS ?RET?` declara uma função
+`tjit::ffi::func LIB CNOME|{CNOME TCLNOME} PARAMS ?RET?` declara uma função
 (`lib/ffi.tcl`): pega o endereço (`jtmir::dlsym`), dá a ela um id e um
 símbolo `jtf_<id>`, e registra em `byName` o nome qualificado do comando e
 `::tjit::ffi::f<id>`.
@@ -1971,7 +1971,7 @@ E_out; }`), que libera o que já foi alocado.
   Ponteiros com tag que funções C devolvem (resultado, saída, campo de
   struct, argumento de callback) são registrados; `pointer.TAG` exige
   registrado com a tag (`NULL` só com `:nullok`); `:dispose` desregistra
-  depois da chamada. Custo: um `Tcl_ObjType` próprio (`tjit::pointer`)
+  depois da chamada. Custo: um `Tcl_ObjType` próprio (`tjit::ffi::pointer`)
   guarda endereço, tag e a **geração** do registro em que o valor foi
   validado; a geração só muda quando algo é desregistrado, então o handle
   de um laço não é procurado de novo. Com isso o SQLite ficou mais rápido
@@ -1989,7 +1989,7 @@ E_out; }`), que libera o que já foi alocado.
   {...}` (para resultado por valor e o protótipo) e uma asserção estática
   `sizeof == tamanho calculado`: se o layout divergir do compilador C, o
   módulo não compila.
-- **Callbacks**: `tjit::ccallback` declara o tipo; o valor é um prefixo de
+- **Callbacks**: `tjit::ffi::callback` declara o tipo; o valor é um prefixo de
   comando. `::tjit::ffi::CallbackAddr` compila (uma vez por tipo e
   comando) uma função C com a assinatura do callback — o endereço do
   interp e o comando estão no código — que monta os argumentos,
@@ -2033,7 +2033,7 @@ callback, `snprintf`), zlib (`compress`/`uncompress` com inout) e SQLite
   dos bit fields passa o dos outros membros, o tipo vira `union { struct
   {...} _m; long long _al; }` (ou `double`/`float` se os primeiros bytes
   forem de ponto flutuante, para não mudar a classe do primeiro eightbyte).
-- **Unions** (`tjit::cunion`, tipo `union.NOME`): todos os campos no
+- **Unions** (`tjit::ffi::union`, tipo `union.NOME`): todos os campos no
   offset 0, no mesmo registro das structs com `isunion`. `get` lê todos os
   campos dos mesmos bytes; por isso `string` é recusada (lixo seria
   desreferenciado) e ponteiros não são registrados (`reg` 0 descendo pelo
@@ -2231,7 +2231,7 @@ No levantamento do tcllib (§43), as recusas caíram de 144 para 77 em
 (`dict set` em variável ligada, `dict append` em variável, `dict merge`)
 sumiram.
 
-## 51. Buffers sem cópia e `tjit::chanfd`
+## 51. Buffers sem cópia e `tjit::net::fd`
 
 - **`bytes[LEN]:out` sem cópia**: antes, o buffer era um `Tcl_Alloc`
   zerado, e depois do C o resultado era copiado para um byte array novo
@@ -2248,10 +2248,10 @@ sumiram.
 - **`retlen`** (anotação de `bytes[LEN]:out`): o comprimento é o
   resultado inteiro da função (`_fr`), como `recv`/`read` devolvem;
   negativo dá buffer vazio. Exige resultado inteiro.
-- **`tjit::chanfd canal ?read|write?`** (`::jtmir::chanfd`):
+- **`tjit::net::fd canal ?read|write?`** (`::jtmir::chanfd`):
   `Tcl_GetChannelHandle` do canal. Esvazia a saída bufferizada do Tcl
   antes; entrada já lida adiantado pelo Tcl seria pulada pelo C, então é
-  erro (`TJIT FFI BUFFERED`).
+  erro (`TJIT NET BUFFERED`).
 
 Com isso `send`/`recv` movem dados entre o socket e byte arrays do Tcl sem
 cópia em espaço de usuário, e `sendfile`/`splice` sem passar pelo
@@ -2338,7 +2338,7 @@ para 1M inteiros) e cada mudança aloca.
 - **FFI**: `T[]` de entrada recebe `data` do vetor sem cópia quando o
   código do elemento é o mesmo e há elementos suficientes para `LEN`
   (`jt_ffi_vecdata`; `_fV` evita o `free`); `bytes` recebe a memória de
-  qualquer vetor (`jt_ffi_bytes`). O wrapper interpretado do `cfunc` deixou
+  qualquer vetor (`jt_ffi_bytes`). O wrapper interpretado do `func` deixou
   de tipar `bytes` (`:bytes` convertia o vetor para byte array na entrada).
 
 Medidas (1M elementos, `tjit::proc`): preencher com `vec set` 18 ms contra
@@ -2401,7 +2401,7 @@ de `ECONNRESET`), e as flags são números que mudam por sistema
   recebe o nome da variável precisaria de `upvar`, e o `:into` exige uma
   local; o custo de um comando (~100 ns) some perto da syscall.
 - **CHAN**: canal Tcl (`Tcl_GetChannelHandle`, com as checagens do
-  `chanfd`: saída bufferizada esvaziada, entrada lida adiantado é erro
+  `tjit::net::fd`: saída bufferizada esvaziada, entrada lida adiantado é erro
   `TJIT NET BUFFERED`) ou fd inteiro. **Erros**: `Tcl_PosixError`
   (`POSIX EPIPE ...`), `EINTR` repetido, `EAGAIN` devolve `-1`;
   `MSG_NOSIGNAL` (ou `SO_NOSIGPIPE`) evita o `SIGPIPE`. `sendall` e
@@ -2477,3 +2477,20 @@ O que saiu:
   comparação com `jitclib::json_check` (C do re2c compilado pelo jitc).
 
 As seções anteriores que falam do jitc ficam como histórico.
+
+## 57. Os comandos da FFI em `::tjit::ffi`
+
+Com `::tjit::data::vec` e `::tjit::net`, o `::tjit` ficou com duas
+famílias misturadas: as ferramentas do compilador (`proc`, `compile`,
+`jit`, `dump`, `report`, `configure`, `cache`, `memtime`, `tcl`) e a FFI,
+cujos nomes levavam um `c` para não colidir no `::tjit` (`clib`, `cfunc`,
+`cstruct`, `cunion`, `ccallback`, mais `pointer`). Num namespace próprio o
+prefixo sobra: `tjit::ffi::lib`, `func`, `struct`, `union`, `callback`,
+`pointer`, exportados. Os procs internos da FFI já moravam em
+`::tjit::ffi` e começam com maiúscula (`Type`, `Params`, `Layout`...), sem
+colisão. O `chanfd` foi para `tjit::net::fd`, com os erros
+`TJIT NET CHANNEL|BUFFERED|BACKEND`, como os dos outros comandos de rede.
+Sem aliases: a biblioteca não tinha usuários com os nomes antigos. O
+`memtime` ficou no `::tjit` (nome específico, ferramenta do compilador; o
+`-perfmap` é estado, do `configure`). Nas seções anteriores os nomes foram
+atualizados no texto.

@@ -72,14 +72,14 @@ procedure's own Tcl frame (`yield`, `info frame`, ...) are
 refused with a clear message. The `tjit::tcl` hatch runs such a fragment
 interpreted inside a compiled procedure.
 
-C libraries are declared, not wrapped: `tjit::cfunc` turns a C function into
+C libraries are declared, not wrapped: `tjit::ffi::func` turns a C function into
 a command, and compiled code calls it directly (see
 [Calling C libraries](docs/book/src/ffi.md)):
 
 ```tcl
-tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.dylib sqlite3.dll}
-tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
+tjit::ffi::lib sqlite3 {libsqlite3.so.0 libsqlite3.dylib sqlite3.dll}
+tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+tjit::ffi::func sqlite3 sqlite3_step {stmt:pointer.stmt} int
 ```
 
 Integers are 64 bits: an operation that would need a bignum raises an error

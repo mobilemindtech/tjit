@@ -3,21 +3,21 @@
 # callback), a Tcl proc (through the callback), and through Tcl's own
 # sqlite3 package (db function).
 set here [file dirname [file normalize [info script]]]
-lappend auto_path [file join $here .. lib]
+set auto_path [linsert $auto_path 0 [file join $here .. lib]]
 package require tjit
 set N [expr {$argc ? [lindex $argv 0] : 200000}]
-tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
+tjit::ffi::lib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
 namespace eval ::sql {
-    tjit::ccallback sqlfn {ctx:pointer n:int argv:pointer[n]}
-    tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-    tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
-    tjit::cfunc sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
-    tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
-    tjit::cfunc sqlite3 sqlite3_value_int64 {v:pointer} int64
-    tjit::cfunc sqlite3 sqlite3_result_int64 {ctx:pointer v:int64}
-    tjit::cfunc sqlite3 sqlite3_create_function_v2 \
+    tjit::ffi::callback sqlfn {ctx:pointer n:int argv:pointer[n]}
+    tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+    tjit::ffi::func sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
+    tjit::ffi::func sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
+    tjit::ffi::func sqlite3 sqlite3_step {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
+    tjit::ffi::func sqlite3 sqlite3_value_int64 {v:pointer} int64
+    tjit::ffi::func sqlite3 sqlite3_result_int64 {ctx:pointer v:int64}
+    tjit::ffi::func sqlite3 sqlite3_create_function_v2 \
         {db:pointer.sqlite3 name:string n:int enc:int app:pointer f:callback.sqlfn step:pointer final:pointer destroy:pointer} int
 
     # f(a) = 2a + 1, compiled and interpreted

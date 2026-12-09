@@ -43,9 +43,11 @@ namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 # typed vectors (§53): ::tjit::data::vec, a command of libjtmir
 namespace eval ::tjit::data { namespace export vec }
 # sockets (§55): ::tjit::net::recv/send/sendall/sendfile, commands of libjtmir
-namespace eval ::tjit::net { namespace export recv send sendall sendfile }
+namespace eval ::tjit::net { namespace export recv send sendall sendfile fd }
+# C functions of other libraries (§44-46): ::tjit::ffi::lib, func, struct...
+namespace eval ::tjit::ffi { namespace export lib func struct union callback pointer }
 namespace eval ::tjit {
-  namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer chanfd jit
+  namespace export proc compile dump configure report tcl cache memtime jit
 }
 
 proc ::tjit::proc {name arglist args} {

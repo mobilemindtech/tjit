@@ -1217,7 +1217,7 @@ JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name) {
 }
 
 /* ---------------------------------------------------------------- FFI
- * (tjit::cfunc, design.md §44-45).  A C pointer as a Tcl value is
+ * (tjit::ffi::func, design.md §44-45).  A C pointer as a Tcl value is
  * "0xADDR^TAG" ("NULL" for none).  Pointers with a tag that C functions
  * return are registered; a parameter pointer.TAG takes only a registered
  * pointer of that tag (or NULL with nullok); pointer takes any. */
@@ -1269,7 +1269,7 @@ static void jt_ptr_free(Tcl_Obj *o) { Tcl_Free(o->internalRep.twoPtrValue.ptr1);
 static void jt_ptr_dup(Tcl_Obj *src, Tcl_Obj *dst);
 static void jt_ptr_str(Tcl_Obj *o);
 static const Tcl_ObjType jt_ptr_type = {
-    "tjit::pointer", jt_ptr_free, jt_ptr_dup, jt_ptr_str, NULL, TCL_OBJTYPE_V0
+    "tjit::ffi::pointer", jt_ptr_free, jt_ptr_dup, jt_ptr_str, NULL, TCL_OBJTYPE_V0
 };
 static JtPtrRep *jt_ptr_rep(void *p, const char *tag, unsigned long gen) {
     size_t n = strlen(tag);
@@ -1517,7 +1517,7 @@ JT_FN Tcl_Obj *jt_ffi_buftake(Tcl_Obj *o, Tcl_WideInt len, Tcl_WideInt cap) {
 }
 JT_FN void jt_ffi_bufdrop(Tcl_Obj *o) { if (o) Tcl_DecrRefCount(o); }
 
-/* structs: layouts computed by tjit::cstruct, registered by name */
+/* structs: layouts computed by tjit::ffi::struct, registered by name */
 /* a bit field: width > 0, its bits at shift in the unit of type code at
  * offset (little-endian targets) */
 typedef struct { char *name; int offset, code, count; char *tag; char *sub; int shift, width; } JtField;

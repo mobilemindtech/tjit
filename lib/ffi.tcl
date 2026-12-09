@@ -1,20 +1,22 @@
-# ffi.tcl -- calling C functions of other libraries (design.md §44-45)
+# ffi.tcl -- calling C functions of other libraries (design.md §44-46)
 #
-#   tjit::clib NAME PATHS            load a shared library (the first of
-#                                    PATHS that loads) under NAME
-#   tjit::cfunc LIB CNAME PARAMS ?RET?
-#   tjit::cfunc LIB {CNAME TCLNAME} PARAMS ?RET?
-#                                    declare a C function of LIB: a command
-#                                    TCLNAME (default CNAME) in the current
-#                                    namespace, and a direct C call from
-#                                    tjit::procs
-#   tjit::cstruct NAME FIELDS        declare a C struct: a command NAME
-#                                    (new, free, get, set, size)
-#   tjit::cunion NAME FIELDS         declare a C union (the same command)
-#   tjit::ccallback NAME PARAMS ?RET? ?DEFAULT?
-#                                    declare a callback type: a parameter
-#                                    callback.NAME takes a command prefix
-#   tjit::pointer register|unregister|registered PTR ?TAG?
+#   tjit::ffi::lib NAME PATHS      load a shared library (the first of PATHS
+#                                  that loads) under NAME
+#   tjit::ffi::func LIB CNAME PARAMS ?RET?
+#   tjit::ffi::func LIB {CNAME TCLNAME} PARAMS ?RET?
+#                                  declare a C function of LIB: a command
+#                                  TCLNAME (default CNAME) in the current
+#                                  namespace, and a direct C call from
+#                                  tjit::procs
+#   tjit::ffi::struct NAME FIELDS  declare a C struct: a command NAME (new,
+#                                  free, get, set, size)
+#   tjit::ffi::union NAME FIELDS   declare a C union (the same command)
+#   tjit::ffi::callback NAME PARAMS ?RET? ?DEFAULT?
+#                                  declare a callback type: a parameter
+#                                  callback.NAME takes a command prefix
+#   tjit::ffi::pointer register|unregister|registered PTR ?TAG?
+#   tjit::net::fd CHAN ?read|write?
+#                                  the file descriptor of a Tcl channel
 #
 # A parameter is name:type with annotations name:type:ann...:
 #   out     the caller passes a variable name; the variable gets the value
@@ -95,12 +97,12 @@ proc ::tjit::ffi::Type {t what} {
     }
     if {[regexp {^(struct|union)\.(\w+)$} $t -> sk sn]} {
         if {![dict exists $structs $sn] || [dict get $structs $sn union] != ($sk eq "union")} {
-            Fail TYPE "unknown $sk \"$sn\" for $what (tjit::c$sk)"
+            Fail TYPE "unknown $sk \"$sn\" for $what (tjit::ffi::$sk)"
         }
         return [dict merge $d [dict create kind struct ctype "jts_$sn" sname $sn]]
     }
     if {[regexp {^callback\.(\w+)$} $t -> cn]} {
-        if {![dict exists $callbacks $cn]} { Fail TYPE "unknown callback type \"$cn\" for $what (tjit::ccallback)" }
+        if {![dict exists $callbacks $cn]} { Fail TYPE "unknown callback type \"$cn\" for $what (tjit::ffi::callback)" }
         return [dict merge $d [dict create kind callback ctype {void *} cbname $cn]]
     }
     set sc [Scalars]
@@ -211,19 +213,20 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
     list $ps $variadic
 }
 
-# tjit::chanfd CHAN ?read|write?: the OS handle (file descriptor) of a Tcl
+# tjit::net::fd CHAN ?read|write?: the OS handle (file descriptor) of a Tcl
 # channel, for C functions such as sendfile, splice or recv
-proc ::tjit::chanfd {chan args} {
+namespace eval ::tjit::net {}
+proc ::tjit::net::fd {chan args} {
     if {[info commands ::jtmir::chanfd] eq ""} {
-        return -code error -errorcode {TJIT FFI BACKEND} "tjit::chanfd needs libjtmir (native/)"
+        return -code error -errorcode {TJIT NET BACKEND} "tjit::net::fd needs libjtmir (native/)"
     }
     tailcall ::jtmir::chanfd $chan {*}$args
 }
 
-proc ::tjit::clib {name paths} {
+proc ::tjit::ffi::lib {name paths} {
     variable ::tjit::ffi::libs
     if {[info commands ::jtmir::dlopen] eq ""} {
-        return -code error -errorcode {TJIT FFI BACKEND} "tjit::clib needs libjtmir (native/)"
+        return -code error -errorcode {TJIT FFI BACKEND} "tjit::ffi::lib needs libjtmir (native/)"
     }
     set errs {}
     foreach p $paths {
@@ -233,14 +236,14 @@ proc ::tjit::clib {name paths} {
         }
         lappend errs $h
     }
-    return -code error -errorcode {TJIT FFI LOAD} "tjit::clib $name: [join $errs {; }]"
+    return -code error -errorcode {TJIT FFI LOAD} "tjit::ffi::lib $name: [join $errs {; }]"
 }
 
-proc ::tjit::cfunc {lib names params {ret void}} {
+proc ::tjit::ffi::func {lib names params {ret void}} {
     variable ::tjit::ffi::libs; variable ::tjit::ffi::funcs
     variable ::tjit::ffi::byName; variable ::tjit::ffi::seq
     if {![dict exists $libs $lib]} {
-        return -code error -errorcode {TJIT FFI LIB} "unknown C library \"$lib\" (tjit::clib)"
+        return -code error -errorcode {TJIT FFI LIB} "unknown C library \"$lib\" (tjit::ffi::lib)"
     }
     lassign $names cname tclname
     if {$tclname eq ""} { set tclname $cname }
@@ -351,12 +354,12 @@ proc ::tjit::ffi::VCall {id fq args} {
 # the C compiler's in generated code (static assertion).  Bit fields follow
 # the platform's rules: those of the System V ABI (gcc, clang), or of MSVC
 # on Windows (where mingw's gcc follows them too).
-proc ::tjit::cstruct {name fields} {
+proc ::tjit::ffi::struct {name fields} {
     ::tjit::ffi::Layout $name $fields 0 [uplevel 1 {namespace current}]
 }
 
 # a union: every field at offset 0
-proc ::tjit::cunion {name fields} {
+proc ::tjit::ffi::union {name fields} {
     ::tjit::ffi::Layout $name $fields 1 [uplevel 1 {namespace current}]
 }
 
@@ -533,7 +536,7 @@ proc ::tjit::ffi::Size {code} {
     dict get {1 1 2 1 3 2 4 2 5 4 6 4 7 8 8 8 9 4 10 8 11 8 12 8} $code
 }
 
-proc ::tjit::ccallback {name params {ret void} {default ""}} {
+proc ::tjit::ffi::callback {name params {ret void} {default ""}} {
     variable ::tjit::ffi::callbacks
     lassign [::tjit::ffi::Params $params "callback $name" 1] ps
     set rd [::tjit::ffi::Type $ret "the result of callback $name"]
@@ -688,7 +691,7 @@ proc ::tjit::ffi::Direct {cmd ps rd} {
 
 proc ::tjit::ffi::CStr {s} { ::tjit::codegen::cstr $s }
 
-proc ::tjit::pointer {sub ptr {tag ""}} {
+proc ::tjit::ffi::pointer {sub ptr {tag ""}} {
     switch -- $sub {
         register - unregister - registered {
             ::jtmir::ffiptr $sub $ptr {*}[expr {$tag eq "" ? "" : [list $tag]}]

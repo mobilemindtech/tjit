@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **FFI commands in `::tjit::ffi`**: `tjit::clib`, `cfunc`, `cstruct`,
+  `cunion`, `ccallback` and `pointer` are now `tjit::ffi::lib`, `func`,
+  `struct`, `union`, `callback` and `pointer` (exported, for
+  `namespace import ::tjit::ffi::*`); `tjit::chanfd` is `tjit::net::fd`,
+  and its errors are `TJIT NET ...`.
 - **Only the `mir` backend**: the optional `jitc` backend is gone, with
   `tjit::configure -backend` and `JT_BACKEND`. libjtmir (built with `make`)
   is the backend; without it `tjit::proc` defines plain procs, as before.
@@ -43,7 +48,7 @@
   `variable`), changed in place as Tcl does. `break`/`continue` in the body
   of `dict update`/`dict with` inside a loop work.
 - `incr` on a generic local changes the value in place when unshared.
-- Fix (FFI): `NAME new` and `NAME set` of a `tjit::cstruct` stored a
+- Fix (FFI): `NAME new` and `NAME set` of a `tjit::ffi::struct` stored a
   `string` field as a pointer into the Tcl value, which dangled once the
   value was freed. The field now gets its own copy, freed by `NAME free`.
 - Fix: a call with every local mirrored (computed variable names) that
@@ -56,7 +61,7 @@
 - FFI: an output buffer `bytes[LEN]:out` is the byte array the variable
   gets, written by the C function in place (no copy, no zeroing when a
   length cuts it). New annotation `retlen`: the buffer is cut to the
-  function's result, as `recv`/`read` return. New `tjit::chanfd`: the file
+  function's result, as `recv`/`read` return. New `tjit::net::fd`: the file
   descriptor of a Tcl channel, for `send`/`recv`/`sendfile`/`splice` on
   sockets and files Tcl opened. Socket I/O through `send`/`recv` runs 4.6x
   faster than through Tcl channels.
@@ -67,7 +72,7 @@
   `len`, `set` and `push` compile inline (5x faster than building a list
   with `lappend`); the value is an abstract list, so `llength`, `lindex`,
   `foreach`, `lrange`, `lsort` read the C array; copy on write as any Tcl
-  value. `tjit::cfunc` passes a vector to `T[]` and `bytes` parameters
+  value. `tjit::ffi::func` passes a vector to `T[]` and `bytes` parameters
   without a copy.
 
 ## 0.2 — renamed to tjit
@@ -86,19 +91,19 @@ changed:
 
 The `jitc` backend (the third-party package) keeps its name.
 
-New: **calling C libraries** without glue code. `tjit::clib` loads a shared
-library; `tjit::cfunc` declares a C function with typed parameters (integers
+New: **calling C libraries** without glue code. `tjit::ffi::lib` loads a shared
+library; `tjit::ffi::func` declares a C function with typed parameters (integers
 range-checked, doubles, strings, byte arrays, tagged pointers, outputs) as a
 command, and `tjit::proc`s call it directly in C. SQLite from compiled code
 runs 2.4x (insert) and 3.9x (select) faster than through Tcl's own sqlite3
 package (`bench/sqlite.tcl`). Also: `inout` parameters, arrays and output
-buffers (`T[LEN]`, `bytes[LEN]`), structs (`tjit::cstruct`, layout checked
-against the C compiler), callbacks (`tjit::ccallback`: a C trampoline
+buffers (`T[LEN]`, `bytes[LEN]`), structs (`tjit::ffi::struct`, layout checked
+against the C compiler), callbacks (`tjit::ffi::callback`: a C trampoline
 compiled per command), variadic functions, and a registry of tagged
-pointers (`:dispose`, `:nullok`, `tjit::pointer`). Structs can have bit
+pointers (`:dispose`, `:nullok`, `tjit::ffi::pointer`). Structs can have bit
 fields (`name:uint:3`, laid out as the platform's C compiler does), arrays
 of structs (`struct.NAME[N]`), and be passed by value (`:byval`);
-`tjit::cunion` declares unions. A callback whose command is a `tjit::proc`
+`tjit::ffi::union` declares unions. A callback whose command is a `tjit::proc`
 calls its compiled code directly: a SQL function for SQLite runs 2.4x
 faster than with the sqlite3 package's `db function` (`bench/sqlfunc.tcl`).
 

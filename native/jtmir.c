@@ -136,7 +136,7 @@ static void *Resolve(const char *name) {
     Tcl_HashEntry *e = Tcl_FindHashEntry(&syms, name);
     if (e) return Tcl_GetHashValue(e);
     if (State()->externs) {
-        /* C functions of other libraries (tjit::cfunc): addresses from dlsym */
+        /* C functions of other libraries (tjit::ffi::func): addresses from dlsym */
         Tcl_Obj *k = Tcl_NewStringObj(name, -1), *v = NULL;
         Tcl_WideInt a;
         Tcl_IncrRefCount(k);
@@ -700,7 +700,7 @@ static int ChanFdCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
     if (!(mode & (dir == 0 ? TCL_READABLE : TCL_WRITABLE))) {
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" wasn't opened for %s",
                                                Tcl_GetString(objv[1]), dir == 0 ? "reading" : "writing"));
-        Tcl_SetErrorCode(interp, "TJIT", "FFI", "CHANNEL", (char *)NULL);
+        Tcl_SetErrorCode(interp, "TJIT", "NET", "CHANNEL", (char *)NULL);
         return TCL_ERROR;
     }
     if ((mode & TCL_WRITABLE) && Tcl_OutputBuffered(ch) > 0 && Tcl_Flush(ch) != TCL_OK) {
@@ -712,12 +712,12 @@ static int ChanFdCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" has %d bytes Tcl already read ahead: "
                                                "read them through Tcl first", Tcl_GetString(objv[1]),
                                                (int)Tcl_InputBuffered(ch)));
-        Tcl_SetErrorCode(interp, "TJIT", "FFI", "BUFFERED", (char *)NULL);
+        Tcl_SetErrorCode(interp, "TJIT", "NET", "BUFFERED", (char *)NULL);
         return TCL_ERROR;
     }
     if (Tcl_GetChannelHandle(ch, dir == 0 ? TCL_READABLE : TCL_WRITABLE, &h) != TCL_OK) {
         Tcl_SetObjResult(interp, Tcl_ObjPrintf("channel \"%s\" has no OS handle", Tcl_GetString(objv[1])));
-        Tcl_SetErrorCode(interp, "TJIT", "FFI", "CHANNEL", (char *)NULL);
+        Tcl_SetErrorCode(interp, "TJIT", "NET", "CHANNEL", (char *)NULL);
         return TCL_ERROR;
     }
     Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)(intptr_t)h));

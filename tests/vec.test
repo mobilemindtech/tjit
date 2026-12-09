@@ -306,9 +306,9 @@ test vec-5.5 {by reference between procedures of one module (direct call)} vec {
 # ---- C functions: a vector passed without a copy
 
 test vec-6.1 {bytes and T[] parameters take a vector's memory} {vec linux} {
-    tjit::clib vc {libc.so.6}
-    tjit::cfunc vc {strnlen vstrnlen} {s:bytes n:size_t} size_t
-    tjit::cfunc vc {memcmp vmemcmp} {a:int32[] b:int32[] n:size_t} int
+    tjit::ffi::lib vc {libc.so.6}
+    tjit::ffi::func vc {strnlen vstrnlen} {s:bytes n:size_t} size_t
+    tjit::ffi::func vc {memcmp vmemcmp} {a:int32[] b:int32[] n:size_t} int
     set x [vec from int32 {1 2 3}]
     list [vstrnlen [vec from uint8 {65 66 0 67}] 4] [vmemcmp $x $x 12] [vmemcmp $x {1 2 3} 12] \
         [vmemcmp $x [vec from int64 {1 2 3}] 12] [expr {[vmemcmp $x {1 2 4} 12] < 0}] [vec type $x]

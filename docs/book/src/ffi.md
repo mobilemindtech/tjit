@@ -1,23 +1,27 @@
 # Calling C libraries
 
-`tjit::clib` loads a shared library and `tjit::cfunc` declares its
+`tjit::ffi::lib` loads a shared library and `tjit::ffi::func` declares its
 functions. No C glue is written: each declaration becomes a Tcl command,
 and a `tjit::proc` that calls it makes a direct C call, with its arguments
 in native types.
 
+The commands are `lib`, `func`, `struct`, `union`, `callback` and
+`pointer` in `::tjit::ffi`; `namespace import ::tjit::ffi::*` brings them
+into a namespace under those short names.
+
 ```tcl
 package require tjit
-tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.dylib sqlite3.dll}
+tjit::ffi::lib sqlite3 {libsqlite3.so.0 libsqlite3.dylib sqlite3.dll}
 
 namespace eval ::sql {
-    tjit::cfunc sqlite3 sqlite3_libversion {} string
-    tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-    tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3} int
-    tjit::cfunc sqlite3 sqlite3_prepare_v2 \
+    tjit::ffi::func sqlite3 sqlite3_libversion {} string
+    tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+    tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3} int
+    tjit::ffi::func sqlite3 sqlite3_prepare_v2 \
         {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
-    tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
-    tjit::cfunc sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_step {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
+    tjit::ffi::func sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
 
     tjit::proc sum {db sql} int {
         sqlite3_prepare_v2 $db $sql -1 st tail
@@ -39,18 +43,18 @@ directly.
 ## Libraries
 
 ```
-tjit::clib name paths
+tjit::ffi::lib name paths
 ```
 
 Loads the first of `paths` that loads (a file name searched as the system
-loader does, or a full path) and names it `name` for `tjit::cfunc`. List
+loader does, or a full path) and names it `name` for `tjit::ffi::func`. List
 the names of every platform you support: `libz.so.1 libz.dylib zlib1.dll`.
 
 ## Functions
 
 ```
-tjit::cfunc lib cname params ?result?
-tjit::cfunc lib {cname tclname} params ?result?
+tjit::ffi::func lib cname params ?result?
+tjit::ffi::func lib {cname tclname} params ?result?
 ```
 
 Declares the C function `cname` of `lib`, as the command `tclname`
@@ -94,8 +98,8 @@ Numbers, pointers, arrays, buffers and structs can be outputs. In a
 `tjit::proc` the variable name must be a literal local variable.
 
 ```tcl
-tjit::clib m {libm.so.6 libSystem.B.dylib msvcrt.dll}
-tjit::cfunc m frexp {x:double exp:int:out} double
+tjit::ffi::lib m {libm.so.6 libSystem.B.dylib msvcrt.dll}
+tjit::ffi::func m frexp {x:double exp:int:out} double
 frexp 8.0 e                  ;# 0.5, and e is 4
 ```
 
@@ -108,13 +112,13 @@ takes only a registered pointer of that tag: a pointer that was closed
 (`:dispose`) or made up raises an error instead of crashing.
 
 ```tcl
-tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
+tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
 sqlite3_close $db
 sqlite3_errmsg $db           ;# error: pointer "0x...^sqlite3" is not registered
 ```
 
 A plain `pointer` parameter takes any pointer, and `NULL`, unchecked.
-`tjit::pointer register|unregister|registered PTR ?TAG?` handles pointers
+`tjit::ffi::pointer register|unregister|registered PTR ?TAG?` handles pointers
 made elsewhere. A function pointer argument (`sqlite3_bind_text`'s
 destructor) can be declared `intptr` to pass `-1` (`SQLITE_TRANSIENT`).
 
@@ -135,9 +139,9 @@ byte array's own bytes, also without a copy. A typed vector
 to `T[]`, and any vector to `bytes`.
 
 ```tcl
-tjit::clib z {libz.so.1 libz.dylib zlib1.dll}
-tjit::cfunc z compressBound {n:ulong} ulong
-tjit::cfunc z compress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
+tjit::ffi::lib z {libz.so.1 libz.dylib zlib1.dll}
+tjit::ffi::func z compressBound {n:ulong} ulong
+tjit::ffi::func z compress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
 set len [compressBound [string length $data]]
 compress packed len $data [string length $data]     ;# packed: len bytes
 ```
@@ -145,8 +149,8 @@ compress packed len $data [string length $data]     ;# packed: len bytes
 ### Structs and unions
 
 ```
-tjit::cstruct NAME fields
-tjit::cunion NAME fields
+tjit::ffi::struct NAME fields
+tjit::ffi::union NAME fields
 ```
 
 Declares a C struct (or union): fields `name:type` of numbers, `string`,
@@ -158,8 +162,8 @@ passes a pointer to a copy (`:out` and `:inout` bring it back), and a result
 `struct.NAME` is returned by value.
 
 ```tcl
-tjit::cstruct div_t {quot:int rem:int}
-tjit::cfunc c div {a:int b:int} struct.div_t
+tjit::ffi::struct div_t {quot:int rem:int}
+tjit::ffi::func c div {a:int b:int} struct.div_t
 div 17 5                     ;# quot 3 rem 2
 ```
 
@@ -168,8 +172,8 @@ msvcrt's `double _cabs(struct _complex z)` takes it (libm's `cabs` takes a
 `double complex`, passed the same way):
 
 ```tcl
-tjit::cstruct complex {x:double y:double}
-tjit::cfunc m cabs {z:struct.complex:byval} double     ;# {_cabs cabs} on Windows
+tjit::ffi::struct complex {x:double y:double}
+tjit::ffi::func m cabs {z:struct.complex:byval} double     ;# {_cabs cabs} on Windows
 cabs {x 3 y 4}               ;# 5.0
 ```
 
@@ -181,8 +185,8 @@ and is a dict inside the dict; `OTHER` must be declared first. A pointer to
 a struct is a field `pointer.OTHER`, read with `OTHER get`:
 
 ```tcl
-tjit::cstruct pt  {x:int32 y:int32}
-tjit::cstruct box {tl:struct.pt br:struct.pt next:pointer.box}
+tjit::ffi::struct pt  {x:int32 y:int32}
+tjit::ffi::struct box {tl:struct.pt br:struct.pt next:pointer.box}
 box new {tl {x 1 y 2} br {x 3 y 4}}
 ```
 
@@ -203,7 +207,7 @@ also copies the string; only a later `set` of the field frees that copy. For tex
 **Bit fields** are fields `name:type:BITS` of an integer type:
 
 ```tcl
-tjit::cstruct flags {kind:uint:3 level:int:5 on:uint8:1 _:int:0 extra:uint16}
+tjit::ffi::struct flags {kind:uint:3 level:int:5 on:uint8:1 _:int:0 extra:uint16}
 ```
 
 A width of 0 starts a new storage unit (its name is not a field). They are
@@ -223,7 +227,7 @@ registered `pointer.NAME`), `NAME get ptr`, `NAME set ptr dict`,
 ### Callbacks
 
 ```
-tjit::ccallback NAME params ?result? ?default?
+tjit::ffi::callback NAME params ?result? ?default?
 ```
 
 Declares a callback type. A parameter `callback.NAME` takes a command
@@ -233,8 +237,8 @@ list) and converts its result. One is compiled per callback type and
 command, the first time it is passed.
 
 ```tcl
-tjit::ccallback row {arg:pointer n:int vals:string[n] cols:string[n]} int
-tjit::cfunc sqlite3 sqlite3_exec \
+tjit::ffi::callback row {arg:pointer n:int vals:string[n] cols:string[n]} int
+tjit::ffi::func sqlite3 sqlite3_exec \
     {db:pointer.sqlite3 sql:string cb:callback.row arg:pointer err:pointer} int
 proc collect {arg n vals cols} { lappend ::rows $vals; return 0 }
 sqlite3_exec $db "SELECT a, b FROM t" collect NULL NULL
@@ -255,8 +259,8 @@ arguments, the call goes through Tcl. If the procedure is redefined or
 renamed, the callback sees it.
 
 ```tcl
-tjit::ccallback binop {a:int64 b:int64} int64
-tjit::cfunc mylib fold {f:callback.binop n:int} int64
+tjit::ffi::callback binop {a:int64 b:int64} int64
+tjit::ffi::func mylib fold {f:callback.binop n:int} int64
 tjit::proc add {a:int b:int} int { expr {$a + $b} }
 fold add 1000000             ;# 1,000,000 calls to add: 16 ms (a Tcl proc: 330 ms)
 ```
@@ -267,7 +271,7 @@ The extra arguments are pairs `type value`, of numbers, strings and
 pointers (passed with C's default promotions):
 
 ```tcl
-tjit::cfunc c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int
+tjit::ffi::func c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int
 set k [snprintf b 64 "%s=%d" string x int 7]     ;# b: "x=7" and zeros
 ```
 
@@ -293,7 +297,7 @@ can be of any element type (the offset and `LEN` are in bytes); for
 
 ```tcl
 namespace import ::tjit::data::vec
-tjit::cfunc c memcpy {dst:int32[2]:into doff:offset.dst src:int32[] soff:offset.src n:size_t} pointer
+tjit::ffi::func c memcpy {dst:int32[2]:into doff:offset.dst src:int32[] soff:offset.src n:size_t} pointer
 set d [vec new int32 4]
 memcpy d 1 [vec from int32 {7 8 9}] 1 8    ;# d is {0 8 9 0}
 ```
@@ -311,12 +315,12 @@ For sockets, [`::tjit::net`](net.md) does this without declarations:
 offsets and range checks. The declarations below are for other functions,
 or for control over every detail.
 
-`tjit::chanfd channel ?read|write?` gives the operating system handle of a
+`tjit::net::fd channel ?read|write?` gives the operating system handle of a
 Tcl channel (a file descriptor; a `SOCKET` or `HANDLE` on Windows), so
 that C functions can work on a socket or file that Tcl opened. Tcl's
 buffered output is flushed first. Input that Tcl has already read ahead
 (by `gets`/`read` on the channel) would be skipped by the C function, so it
-is an error (`TJIT FFI BUFFERED`): read it through Tcl first, or don't mix
+is an error (`TJIT NET BUFFERED`): read it through Tcl first, or don't mix
 the two on one channel.
 
 With `send` and `recv` the data goes between the socket and Tcl byte
@@ -324,16 +328,16 @@ arrays with no copy in user space; `sendfile` (Linux) sends a file to a
 socket without the data passing through the process at all:
 
 ```tcl
-tjit::clib c {libc.so.6}
-tjit::cfunc c send {fd:int buf:bytes n:size_t flags:int} int64
-tjit::cfunc c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
-tjit::cfunc c sendfile {out:int in:int off:pointer n:size_t} int64
+tjit::ffi::lib c {libc.so.6}
+tjit::ffi::func c send {fd:int buf:bytes n:size_t flags:int} int64
+tjit::ffi::func c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+tjit::ffi::func c sendfile {out:int in:int off:pointer n:size_t} int64
 
 fconfigure $sock -translation binary
-set fd [tjit::chanfd $sock]
+set fd [tjit::net::fd $sock]
 send $fd $data [string length $data] 0
 set k [recv $fd buf 65536 0]       ;# buf: the k bytes received
-sendfile $fd [tjit::chanfd $file] NULL $size
+sendfile $fd [tjit::net::fd $file] NULL $size
 ```
 
 Receiving 655 MB in 32 KB blocks over a local socket from a `tjit::proc`:
@@ -345,8 +349,8 @@ send from and receive into a typed vector, at an offset:
 
 ```tcl
 namespace import ::tjit::data::vec
-tjit::cfunc c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
-tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+tjit::ffi::func c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
+tjit::ffi::func c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
 
 tjit::proc readRequest {fd} {
     set buf [vec new byte 65536]
@@ -371,7 +375,7 @@ and returns how many it wrote; `vec get $buf $i` reads them as numbers.
 prepared statement, then reads them back, against Tcl's own `sqlite3`
 package (a C extension):
 
-| | tjit + `tjit::cfunc` | sqlite3 package | speedup |
+| | tjit + `tjit::ffi::func` | sqlite3 package | speedup |
 |---|---:|---:|---:|
 | insert | 207 ms | 505 ms | **2.4x** |
 | select and sum | 67 ms | 259 ms | **3.9x** |

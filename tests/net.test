@@ -25,7 +25,7 @@ test net-1.1 {send from a vec at an offset, recv into a vec at an offset; a shar
     set keep $buf
     lappend r [recv $sv buf 2 3] [vec list $buf] [vec list $keep]
     # a byte array, sendall, a file descriptor
-    lappend r [sendall $cl abcdef 4] [recv [tjit::chanfd $sv read] buf 0 2] [vec list $buf]
+    lappend r [sendall $cl abcdef 4] [recv [tjit::net::fd $sv read] buf 0 2] [vec list $buf]
     close $cl
     lappend r [recv $sv buf 0 4]
     close $sv

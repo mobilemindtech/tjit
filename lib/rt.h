@@ -401,7 +401,7 @@ JT_FN int jt_tail_eval(Tcl_Interp *interp, Tcl_Obj *cmd, int nr);
 JT_FN int jt_logcmd(Tcl_Interp *interp, const char *cmd, Tcl_Size len, int line);
 JT_FN int jt_tailcall_list(Tcl_Interp *interp, Tcl_Obj **pend, Tcl_Obj *l);
 JT_FN void *jt_cmd_proc(Tcl_Interp *interp, Tcl_Obj *name);
-/* FFI (tjit::cfunc, design.md §44-45) */
+/* FFI (tjit::ffi::func, design.md §44-45) */
 /* element codes: arrays, struct fields */
 #define JT_E_I8 1
 #define JT_E_U8 2

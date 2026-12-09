@@ -10,7 +10,7 @@ one element type held in a Tcl value:
   4–5 ns per element, against 80 ns to build a list with `lappend`;
 - it is still a Tcl value: it prints as a list of numbers, list commands
   read it, and it is copied on write like any other value;
-- a C function declared with `tjit::cfunc` gets its memory with no copy.
+- a C function declared with `tjit::ffi::func` gets its memory with no copy.
 
 ```tcl
 package require tjit
@@ -114,7 +114,7 @@ the command.
 
 ## With C functions
 
-A `T[]` parameter of `tjit::cfunc` takes a vector of the same element type
+A `T[]` parameter of `tjit::ffi::func` takes a vector of the same element type
 (`int32[]` and an `int32` vector, `double[]` and a `double` vector) without
 a copy: the function gets the vector's own memory. With a declared length
 (`T[LEN]`), the vector must have at least `LEN` elements, or it is copied.
@@ -122,8 +122,8 @@ A `bytes` parameter takes any vector's memory as bytes. Other values are
 converted as before.
 
 ```tcl
-tjit::clib c {libc.so.6}
-tjit::cfunc c {memcmp memcmpi} {a:int32[] b:int32[] n:size_t} int
+tjit::ffi::lib c {libc.so.6}
+tjit::ffi::func c {memcmp memcmpi} {a:int32[] b:int32[] n:size_t} int
 set x [vec from int32 {1 2 3}]
 memcmpi $x $x 12        ;# 0, no copy of either argument
 ```
@@ -136,7 +136,7 @@ only reference, and copied first otherwise. A parameter `name:offset.P`
 points `P` into the middle of the vector, with the range checked:
 
 ```tcl
-tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+tjit::ffi::func c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
 set buf [vec new byte 4096]
 set k [recv $fd buf 100 512 0]     ;# up to 512 bytes into buf[100..611]
 ```

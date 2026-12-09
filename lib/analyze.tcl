@@ -736,7 +736,7 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
         if {[lindex $cands 0] eq [lindex $cands 1]} { set cands [lrange $cands 0 0] }
     }
     foreach c $cands {
-        # a C function (tjit::cfunc): called directly
+        # a C function (tjit::ffi::func): called directly
         if {[dict exists $::tjit::ffi::byName $c]} { return [list ffi [dict get $::tjit::ffi::byName $c]] }
         # what the resolution saw, for the compile cache to check later
         variable deps

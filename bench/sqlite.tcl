@@ -1,26 +1,26 @@
-# sqlite.tcl ?N? -- SQLite from tjit::procs through tjit::cfunc (direct C
+# sqlite.tcl ?N? -- SQLite from tjit::procs through tjit::ffi::func (direct C
 # calls) against Tcl's own sqlite3 package: insert N rows with a prepared
 # statement in one transaction, then read them back.
 set here [file dirname [file normalize [info script]]]
-lappend auto_path [file join $here .. lib]
+set auto_path [linsert $auto_path 0 [file join $here .. lib]]
 package require tjit
-tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
+tjit::ffi::lib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
 namespace eval ::sql {
-    tjit::cfunc sqlite3 sqlite3_libversion {} string
-    tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-    tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3} int
-    tjit::cfunc sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
-    tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
-    tjit::cfunc sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
-    tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_reset {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
-    tjit::cfunc sqlite3 sqlite3_bind_int64 {stmt:pointer.stmt i:int v:int64} int
-    tjit::cfunc sqlite3 sqlite3_bind_double {stmt:pointer.stmt i:int v:double} int
-    tjit::cfunc sqlite3 sqlite3_bind_text {stmt:pointer.stmt i:int v:string n:int destructor:intptr} int
-    tjit::cfunc sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
-    tjit::cfunc sqlite3 sqlite3_column_double {stmt:pointer.stmt i:int} double
-    tjit::cfunc sqlite3 sqlite3_column_text {stmt:pointer.stmt i:int} string
+    tjit::ffi::func sqlite3 sqlite3_libversion {} string
+    tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+    tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3} int
+    tjit::ffi::func sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
+    tjit::ffi::func sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
+    tjit::ffi::func sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
+    tjit::ffi::func sqlite3 sqlite3_step {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_reset {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
+    tjit::ffi::func sqlite3 sqlite3_bind_int64 {stmt:pointer.stmt i:int v:int64} int
+    tjit::ffi::func sqlite3 sqlite3_bind_double {stmt:pointer.stmt i:int v:double} int
+    tjit::ffi::func sqlite3 sqlite3_bind_text {stmt:pointer.stmt i:int v:string n:int destructor:intptr} int
+    tjit::ffi::func sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
+    tjit::ffi::func sqlite3 sqlite3_column_double {stmt:pointer.stmt i:int} double
+    tjit::ffi::func sqlite3 sqlite3_column_text {stmt:pointer.stmt i:int} string
 }
 namespace eval ::sql {
     # SQLITE_TRANSIENT: sqlite copies the text

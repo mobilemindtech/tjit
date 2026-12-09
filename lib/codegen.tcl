@@ -1743,7 +1743,7 @@ proc ::tjit::codegen::HasTail {info idx procs} {
     return 0
 }
 
-# A call of a C function declared with tjit::cfunc (§44-45).  Stages: the
+# A call of a C function declared with tjit::ffi::func (§44-45).  Stages: the
 # argument values (boxing, infallible), the scalar conversions, the arrays,
 # buffers and structs (their lengths may be other arguments), the call, the
 # outputs put in their locals, the frees.  A failed conversion goes to the
@@ -3672,7 +3672,7 @@ proc ::tjit::codegen::module {procs infos} {
         foreach i $deferIdx { append fwd "int JTC$i\(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]);\n" }
         set bodies "$fwd$bodies"
     }
-    # C functions called (tjit::cfunc): their prototypes
+    # C functions called (tjit::ffi::func): their prototypes
     if {[dict size $ffiUsed]} {
         set protos ""
         set sns {}

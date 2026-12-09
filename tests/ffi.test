@@ -1,21 +1,21 @@
-# ffi.test -- C functions of other libraries: tjit::clib, tjit::cfunc
+# ffi.test -- C functions of other libraries: tjit::ffi::lib, tjit::ffi::func
 source [file join [file dirname [file normalize [info script]]] common.tcl]
 
 testConstraint mirBackend $::tjit::available
 # the C library and libm of this platform
 set libc {libc.so.6 libc.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
 set libm {libm.so.6 libm.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
-testConstraint libc [expr {[testConstraint mirBackend] && ![catch {tjit::clib c $libc}]}]
-testConstraint libm [expr {[testConstraint mirBackend] && ![catch {tjit::clib m $libm}]}]
+testConstraint libc [expr {[testConstraint mirBackend] && ![catch {tjit::ffi::lib c $libc}]}]
+testConstraint libm [expr {[testConstraint mirBackend] && ![catch {tjit::ffi::lib m $libm}]}]
 testConstraint sqlite [expr {[testConstraint mirBackend] && ![catch {
-    tjit::clib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib /usr/lib/libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
+    tjit::ffi::lib sqlite3 {libsqlite3.so.0 libsqlite3.so libsqlite3.dylib /usr/lib/libsqlite3.dylib sqlite3.dll libsqlite3-0.dll}
 }]}]
 
 test ffi-1.1 {integers and strings, from Tcl and from a compiled procedure} -constraints libc -body {
     namespace eval ::ffc {
-        tjit::cfunc c strlen {s:string} size_t
-        tjit::cfunc c abs {x:int} int
-        tjit::cfunc c {labs labs64} {x:long} long
+        tjit::ffi::func c strlen {s:string} size_t
+        tjit::ffi::func c abs {x:int} int
+        tjit::ffi::func c {labs labs64} {x:long} long
         tjit::proc both {s:string n:int} { list [strlen $s] [abs $n] [labs64 [expr {-$n}]] }
     }
     list [::ffc::strlen "héllo"] [::ffc::abs -5] [::ffc::both abc -7] \
@@ -24,7 +24,7 @@ test ffi-1.1 {integers and strings, from Tcl and from a compiled procedure} -con
 
 test ffi-1.2 {integer range of the C type; double where an integer is due} -constraints libc -body {
     namespace eval ::ffr {
-        tjit::cfunc c abs {x:int} int
+        tjit::ffi::func c abs {x:int} int
         tjit::proc big {n:int} { abs $n }
     }
     list [catch {::ffr::abs 4294967296} m o] $m [dict get $o -errorcode] \
@@ -33,8 +33,8 @@ test ffi-1.2 {integer range of the C type; double where an integer is due} -cons
 
 test ffi-1.3 {doubles: libm in a compiled loop, same as expr} -constraints libm -body {
     namespace eval ::ffm {
-        tjit::cfunc m cos {x:double} double
-        tjit::cfunc m pow {x:double y:double} double
+        tjit::ffi::func m cos {x:double} double
+        tjit::ffi::func m pow {x:double y:double} double
         tjit::proc sum {n:int} double {
             set s 0.0
             for {set i 0} {$i < $n} {incr i} { set s [expr {$s + [cos $i] + [pow $i 0.5]}] }
@@ -47,28 +47,28 @@ test ffi-1.3 {doubles: libm in a compiled loop, same as expr} -constraints libm 
 } -result {1 1.0}
 
 test ffi-1.4 {declaration errors} -constraints mirBackend -body {
-    list [catch {tjit::cfunc nolib f {} int} m] $m \
-         [catch {tjit::clib nolib {/no/such/lib.so}} m o] [dict get $o -errorcode] \
-         [catch {tjit::cfunc c strlen {s:text} int} m] $m \
-         [catch {tjit::cfunc c strlen {s} int} m] $m \
-         [catch {tjit::cfunc c strlen {s:string:out} int} m] $m \
-         [catch {tjit::cfunc c no_such_function_xyz {} int} m] $m
-} -result {1 {unknown C library "nolib" (tjit::clib)} 1 {TJIT FFI LOAD} 1 {unknown C type "text" for parameter s of strlen} 1 {bad parameter "s" of strlen: name:type, name:type:out ...} 1 {out parameter s of strlen must be a number, pointer, array, buffer or struct} 1 {symbol "no_such_function_xyz" not found}}
+    list [catch {tjit::ffi::func nolib f {} int} m] $m \
+         [catch {tjit::ffi::lib nolib {/no/such/lib.so}} m o] [dict get $o -errorcode] \
+         [catch {tjit::ffi::func c strlen {s:text} int} m] $m \
+         [catch {tjit::ffi::func c strlen {s} int} m] $m \
+         [catch {tjit::ffi::func c strlen {s:string:out} int} m] $m \
+         [catch {tjit::ffi::func c no_such_function_xyz {} int} m] $m
+} -result {1 {unknown C library "nolib" (tjit::ffi::lib)} 1 {TJIT FFI LOAD} 1 {unknown C type "text" for parameter s of strlen} 1 {bad parameter "s" of strlen: name:type, name:type:out ...} 1 {out parameter s of strlen must be a number, pointer, array, buffer or struct} 1 {symbol "no_such_function_xyz" not found}}
 
 test ffi-2.1 {sqlite: outputs, tagged pointers, prepared statements from compiled code} -constraints sqlite -body {
     namespace eval ::ffs {
-        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3} int
-        tjit::cfunc sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
-        tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
-        tjit::cfunc sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
-        tjit::cfunc sqlite3 sqlite3_step {stmt:pointer.stmt} int
-        tjit::cfunc sqlite3 sqlite3_reset {stmt:pointer.stmt} int
-        tjit::cfunc sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
-        tjit::cfunc sqlite3 sqlite3_bind_int64 {stmt:pointer.stmt i:int v:int64} int
-        tjit::cfunc sqlite3 sqlite3_bind_text {stmt:pointer.stmt i:int v:string n:int destructor:intptr} int
-        tjit::cfunc sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
-        tjit::cfunc sqlite3 sqlite3_column_text {stmt:pointer.stmt i:int} string
+        tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3} int
+        tjit::ffi::func sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
+        tjit::ffi::func sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:pointer arg:pointer err:pointer} int
+        tjit::ffi::func sqlite3 sqlite3_prepare_v2 {db:pointer.sqlite3 sql:string n:int stmt:pointer.stmt:out tail:pointer:out} int
+        tjit::ffi::func sqlite3 sqlite3_step {stmt:pointer.stmt} int
+        tjit::ffi::func sqlite3 sqlite3_reset {stmt:pointer.stmt} int
+        tjit::ffi::func sqlite3 sqlite3_finalize {stmt:pointer.stmt} int
+        tjit::ffi::func sqlite3 sqlite3_bind_int64 {stmt:pointer.stmt i:int v:int64} int
+        tjit::ffi::func sqlite3 sqlite3_bind_text {stmt:pointer.stmt i:int v:string n:int destructor:intptr} int
+        tjit::ffi::func sqlite3 sqlite3_column_int64 {stmt:pointer.stmt i:int} int64
+        tjit::ffi::func sqlite3 sqlite3_column_text {stmt:pointer.stmt i:int} string
         tjit::proc fill {db n:int} {
             sqlite3_exec $db "CREATE TABLE t(a INTEGER, c TEXT)" NULL NULL NULL
             sqlite3_prepare_v2 $db "INSERT INTO t VALUES (?, ?)" -1 st tail
@@ -101,7 +101,7 @@ test ffi-2.1 {sqlite: outputs, tagged pointers, prepared statements from compile
 
 test ffi-2.2 {an output must be a literal local name} -constraints sqlite -body {
     namespace eval ::ffo {
-        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
         tjit::proc bad {f v} { sqlite3_open $f $v }
     }
     list [catch {::ffo::bad :memory: x} m] [lindex [split $m \n] 0]
@@ -109,31 +109,31 @@ test ffi-2.2 {an output must be a literal local name} -constraints sqlite -body 
 
 
 # ---------------------------------------------------------------- phase 2
-testConstraint libz [expr {[testConstraint mirBackend] && ![catch {tjit::clib z {libz.so.1 libz.so libz.dylib /usr/lib/libz.dylib zlib1.dll}}]}]
+testConstraint libz [expr {[testConstraint mirBackend] && ![catch {tjit::ffi::lib z {libz.so.1 libz.so libz.dylib /usr/lib/libz.dylib zlib1.dll}}]}]
 
 test ffi-3.1 {pointer registry: unregistered, dispose, nullok, manual registration} -constraints sqlite -body {
     namespace eval ::ffp {
-        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
-        tjit::cfunc sqlite3 {sqlite3_close closeNull} {db:pointer.sqlite3:nullok} int
-        tjit::cfunc sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
+        tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
+        tjit::ffi::func sqlite3 {sqlite3_close closeNull} {db:pointer.sqlite3:nullok} int
+        tjit::ffi::func sqlite3 sqlite3_errmsg {db:pointer.sqlite3} string
     }
     ::ffp::sqlite3_open :memory: db
     set a [::ffp::sqlite3_errmsg $db]
     set fake [string map {0x 0x1} $db]
     set b [list [catch {::ffp::sqlite3_errmsg $fake} m o] [dict get $o -errorcode]]
     ::ffp::sqlite3_close $db
-    set c [list [catch {::ffp::sqlite3_errmsg $db} m o] [dict get $o -errorcode] [tjit::pointer registered $db]]
+    set c [list [catch {::ffp::sqlite3_errmsg $db} m o] [dict get $o -errorcode] [tjit::ffi::pointer registered $db]]
     set d [list [catch {::ffp::sqlite3_errmsg NULL} m] $m [::ffp::closeNull NULL]]
     list $a $b $c $d
 } -result {{not an error} {1 {TJIT FFI UNREGISTERED}} {1 {TJIT FFI UNREGISTERED} 0} {1 {NULL pointer where a pointer to sqlite3 is due} 0}}
 
 test ffi-3.2 {scalar output, struct by value, arrays in and out} -constraints {libc libm} -body {
     namespace eval ::ffa {
-        tjit::cfunc m frexp {x:double exp:int:out} double
-        tjit::cstruct div_t {quot:int rem:int}
-        tjit::cfunc c div {a:int b:int} struct.div_t
-        tjit::cfunc c {memcpy copy3} {dst:double[3]:out src:double[3] n:size_t} pointer
+        tjit::ffi::func m frexp {x:double exp:int:out} double
+        tjit::ffi::struct div_t {quot:int rem:int}
+        tjit::ffi::func c div {a:int b:int} struct.div_t
+        tjit::ffi::func c {memcpy copy3} {dst:double[3]:out src:double[3] n:size_t} pointer
         tjit::proc split {x:double} { set m [frexp $x e]; list $m $e }
         tjit::proc both {a:int b:int} { div $a $b }
         tjit::proc dup {l} { copy3 out $l 24; return $out }
@@ -145,9 +145,9 @@ test ffi-3.2 {scalar output, struct by value, arrays in and out} -constraints {l
 
 test ffi-3.3 {structs: out parameter, nested access, new/get/set/free} -constraints libc -body {
     namespace eval ::ffs3 {
-        tjit::cstruct pt {x:int32 y:int32}
-        tjit::cstruct box {name:char[8] tl:struct.pt br:struct.pt flags:uint8[4] scale:double}
-        tjit::cfunc c {memcpy copybox} {dst:struct.box:out src:struct.box n:size_t} pointer
+        tjit::ffi::struct pt {x:int32 y:int32}
+        tjit::ffi::struct box {name:char[8] tl:struct.pt br:struct.pt flags:uint8[4] scale:double}
+        tjit::ffi::func c {memcpy copybox} {dst:struct.box:out src:struct.box n:size_t} pointer
         tjit::proc roundtrip {b} { copybox out $b [box size]; return $out }
     }
     set b {name abc tl {x 1 y 2} br {x 3 y 4} flags {1 2 3} scale 0.5}
@@ -161,9 +161,9 @@ test ffi-3.3 {structs: out parameter, nested access, new/get/set/free} -constrai
 
 test ffi-3.3b {structs: new/set copy string fields, which outlive their Tcl values} -constraints libc -body {
     namespace eval ::ffs3b {
-        tjit::cstruct who {name:string tags:string[2]}
-        tjit::cstruct rec {id:int w:struct.who}
-        tjit::cfunc c strlen {s:pointer} size_t
+        tjit::ffi::struct who {name:string tags:string[2]}
+        tjit::ffi::struct rec {id:int w:struct.who}
+        tjit::ffi::func c strlen {s:pointer} size_t
     }
     set p [::ffs3b::rec new [list id 1 w [list name [string repeat ab 4] tags [list [string repeat x 3] y]]]]
     for {set i 0} {$i < 2000} {incr i} { set junk($i) [string repeat z 16] }
@@ -178,9 +178,9 @@ test ffi-3.3b {structs: new/set copy string fields, which outlive their Tcl valu
 
 test ffi-3.4 {zlib: an output buffer sized by an inout length} -constraints libz -body {
     namespace eval ::ffz {
-        tjit::cfunc z compressBound {n:ulong} ulong
-        tjit::cfunc z compress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
-        tjit::cfunc z uncompress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
+        tjit::ffi::func z compressBound {n:ulong} ulong
+        tjit::ffi::func z compress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
+        tjit::ffi::func z uncompress {dst:bytes[dlen]:out dlen:ulong:inout src:bytes slen:ulong} int
         tjit::proc roundtrip {data:bytes} {
             set n [string length $data]
             set clen [compressBound $n]
@@ -200,9 +200,9 @@ test ffi-3.4 {zlib: an output buffer sized by an inout length} -constraints libz
 # ---------------------------------------------------------------- phase 3
 test ffi-4.1 {callbacks: qsort with a Tcl comparison; errors in the callback} -constraints libc -body {
     namespace eval ::ffq {
-        tjit::cstruct ival {v:int32}
-        tjit::ccallback cmp {a:pointer.ival b:pointer.ival} int
-        tjit::cfunc c qsort {base:int32[n]:inout n:size_t size:size_t cmp:callback.cmp}
+        tjit::ffi::struct ival {v:int32}
+        tjit::ffi::callback cmp {a:pointer.ival b:pointer.ival} int
+        tjit::ffi::func c qsort {base:int32[n]:inout n:size_t size:size_t cmp:callback.cmp}
         proc desc {a b} { expr {[ival get $b] eq [ival get $a] ? 0 : [dict get [ival get $b] v] - [dict get [ival get $a] v]} }
         proc boom {a b} { error "no order" }
         tjit::proc sorted {l} { set n [llength $l]; qsort l $n 4 ::ffq::desc; return $l }
@@ -214,10 +214,10 @@ test ffi-4.1 {callbacks: qsort with a Tcl comparison; errors in the callback} -c
 
 test ffi-4.2 {callbacks: sqlite3_exec rows as string arrays} -constraints sqlite -body {
     namespace eval ::ffx {
-        tjit::cfunc sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
-        tjit::cfunc sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
-        tjit::ccallback row {arg:pointer n:int vals:string[n] cols:string[n]} int
-        tjit::cfunc sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:callback.row arg:pointer err:pointer} int
+        tjit::ffi::func sqlite3 sqlite3_open {filename:string db:pointer.sqlite3:out} int
+        tjit::ffi::func sqlite3 sqlite3_close {db:pointer.sqlite3:dispose} int
+        tjit::ffi::callback row {arg:pointer n:int vals:string[n] cols:string[n]} int
+        tjit::ffi::func sqlite3 sqlite3_exec {db:pointer.sqlite3 sql:string cb:callback.row arg:pointer err:pointer} int
         variable rows {}
         proc collect {arg n vals cols} { variable rows; lappend rows [dict create {*}[concat {*}[lmap c $cols v $vals {list $c $v}]]]; return 0 }
     }
@@ -231,8 +231,8 @@ test ffi-4.2 {callbacks: sqlite3_exec rows as string arrays} -constraints sqlite
 test ffi-4.3 {variadic: snprintf from Tcl and from compiled code} -constraints libc -body {
     namespace eval ::ffv {
         # msvcrt.dll has only _snprintf
-        if {[catch {tjit::cfunc c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int}]} {
-            tjit::cfunc c {_snprintf snprintf} {buf:bytes[n]:out n:size_t fmt:string ...} int
+        if {[catch {tjit::ffi::func c snprintf {buf:bytes[n]:out n:size_t fmt:string ...} int}]} {
+            tjit::ffi::func c {_snprintf snprintf} {buf:bytes[n]:out n:size_t fmt:string ...} int
         }
         tjit::proc fmt {a:int s:string d:double} {
             set k [snprintf b 64 "%d|%s|%.3f|%5.1f" int $a string $s double $d double 2.5]
@@ -257,19 +257,19 @@ proc ::BuildFfiTest {} {
     return $so
 }
 set ::ffitestLib [expr {[testConstraint mirBackend] ? [BuildFfiTest] : ""}]
-testConstraint ffitest [expr {$::ffitestLib ne "" && ![catch {tjit::clib ft [list $::ffitestLib]}]}]
+testConstraint ffitest [expr {$::ffitestLib ne "" && ![catch {tjit::ffi::lib ft [list $::ffitestLib]}]}]
 
 test ffi-5.1 {bit fields: the C compiler's layout, values in and out, range} -constraints ffitest -body {
     namespace eval ::ffb {
-        tjit::cstruct bits {a:uint:3 b:int:5 c:uint8:2 d:uint64:40 e:int16}
-        tjit::cstruct bits2 {x:int8 d:uint64:40}
-        tjit::cstruct bits3 {a:uint8:3 b:uint:20 c:uint8:7 _:int:0 s:int16:4}
-        tjit::cfunc ft bits_sizeof {k:int} int
-        tjit::cfunc ft bits_fill {p:struct.bits:out}
-        tjit::cfunc ft bits_sum {p:struct.bits} int64
-        tjit::cfunc ft bits2_fill {p:struct.bits2:out}
-        tjit::cfunc ft bits3_fill {p:struct.bits3:out}
-        tjit::cfunc ft bits3_sum {p:struct.bits3} int64
+        tjit::ffi::struct bits {a:uint:3 b:int:5 c:uint8:2 d:uint64:40 e:int16}
+        tjit::ffi::struct bits2 {x:int8 d:uint64:40}
+        tjit::ffi::struct bits3 {a:uint8:3 b:uint:20 c:uint8:7 _:int:0 s:int16:4}
+        tjit::ffi::func ft bits_sizeof {k:int} int
+        tjit::ffi::func ft bits_fill {p:struct.bits:out}
+        tjit::ffi::func ft bits_sum {p:struct.bits} int64
+        tjit::ffi::func ft bits2_fill {p:struct.bits2:out}
+        tjit::ffi::func ft bits3_fill {p:struct.bits3:out}
+        tjit::ffi::func ft bits3_sum {p:struct.bits3} int64
         tjit::proc roundtrip {} { bits_fill b; list [bits_sum $b] $b }
     }
     namespace eval ::ffb {
@@ -282,26 +282,26 @@ test ffi-5.1 {bit fields: the C compiler's layout, values in and out, range} -co
 
 test ffi-5.2 {unions} -constraints ffitest -body {
     namespace eval ::ffu {
-        tjit::cunion num {i:int d:double s:char[12]}
-        tjit::cunion ubits {all:uint lo:uint8:4}
-        tjit::cfunc ft num_d {u:union.num} double
-        tjit::cfunc ft num_set {u:union.num:out}
-        tjit::cfunc ft ubits_lo {u:union.ubits} int
+        tjit::ffi::union num {i:int d:double s:char[12]}
+        tjit::ffi::union ubits {all:uint lo:uint8:4}
+        tjit::ffi::func ft num_d {u:union.num} double
+        tjit::ffi::func ft num_set {u:union.num:out}
+        tjit::ffi::func ft ubits_lo {u:union.ubits} int
         tjit::proc d {x:double} double { num_d [dict create d $x] }
     }
     namespace eval ::ffu {
         list [num size] [num_d {d 2.5}] [d -1.25] [num_set u; dict get $u s] [ubits_lo {all 0x1234}] \
-            [catch {tjit::cunion bad {s:string}} m] $m [catch {tjit::cfunc ft num_d {u:struct.num} double} m] $m
+            [catch {tjit::ffi::union bad {s:string}} m] $m [catch {tjit::ffi::func ft num_d {u:struct.num} double} m] $m
     }
-} -cleanup { namespace delete ::ffu } -result {16 2.5 -1.25 {hi union} 4 1 {field s of union bad: a string in a union could be read as any other member; use pointer or char[N]} 1 {unknown struct "num" for parameter u of num_d (tjit::cstruct)}}
+} -cleanup { namespace delete ::ffu } -result {16 2.5 -1.25 {hi union} 4 1 {field s of union bad: a string in a union could be read as any other member; use pointer or char[N]} 1 {unknown struct "num" for parameter u of num_d (tjit::ffi::struct)}}
 
 test ffi-5.3 {arrays of structs: parameters (in, out) and fields} -constraints ffitest -body {
     namespace eval ::ffa {
-        tjit::cstruct pt {x:double y:double}
-        tjit::cstruct tri {v:struct.pt[3] tag:int}
-        tjit::cfunc ft pts_sum {a:struct.pt[] n:int} double
-        tjit::cfunc ft pts_fill {a:struct.pt[n]:out n:int}
-        tjit::cfunc ft tri_sum {t:struct.tri} double
+        tjit::ffi::struct pt {x:double y:double}
+        tjit::ffi::struct tri {v:struct.pt[3] tag:int}
+        tjit::ffi::func ft pts_sum {a:struct.pt[] n:int} double
+        tjit::ffi::func ft pts_fill {a:struct.pt[n]:out n:int}
+        tjit::ffi::func ft tri_sum {t:struct.tri} double
         tjit::proc go {} { pts_fill ps 2; list $ps [pts_sum $ps 2] }
     }
     namespace eval ::ffa {
@@ -315,30 +315,30 @@ test ffi-5.3 {arrays of structs: parameters (in, out) and fields} -constraints f
 
 test ffi-5.4 {structs by value: parameters and results of every ABI class} -constraints ffitest -body {
     namespace eval ::ffv {
-        tjit::cstruct pt {x:double y:double}
-        tjit::cstruct small {a:int b:int8}
-        tjit::cstruct mixed {n:int f:float d:double}
-        tjit::cstruct big {a:double[3] n:int}
-        tjit::cfunc ft pt_len2 {p:struct.pt:byval} double
-        tjit::cfunc ft small_v {s:struct.small:byval} int
-        tjit::cfunc ft mixed_v {m:struct.mixed:byval k:int} double
-        tjit::cfunc ft big_v {k:int b:struct.big:byval z:double} double
-        tjit::cfunc ft big_make {n:int} struct.big
+        tjit::ffi::struct pt {x:double y:double}
+        tjit::ffi::struct small {a:int b:int8}
+        tjit::ffi::struct mixed {n:int f:float d:double}
+        tjit::ffi::struct big {a:double[3] n:int}
+        tjit::ffi::func ft pt_len2 {p:struct.pt:byval} double
+        tjit::ffi::func ft small_v {s:struct.small:byval} int
+        tjit::ffi::func ft mixed_v {m:struct.mixed:byval k:int} double
+        tjit::ffi::func ft big_v {k:int b:struct.big:byval z:double} double
+        tjit::ffi::func ft big_make {n:int} struct.big
         tjit::proc go {n:int} { list [pt_len2 {x 3 y 4}] [small_v {a 7 b 9}] [big_v 2 [big_make $n] 0.5] }
     }
     namespace eval ::ffv {
         list [pt_len2 {x 3 y 4}] [small_v {a 7 b 9}] [mixed_v {n 1 f 0.5 d 2.25} 10] \
             [big_v 2 {a {1 2 3} n 4} 0.5] [big_make 5] [go 1] \
-            [catch {tjit::cfunc ft pt_len2 {p:struct.pt:out:byval} double} m] $m
+            [catch {tjit::ffi::func ft pt_len2 {p:struct.pt:out:byval} double} m] $m
     }
 } -cleanup { namespace delete ::ffv } -result {25.0 709 13.75 329.5 {a {5.0 6.0 7.0} n -5} {25.0 709 319.5} 1 {byval is for struct inputs (p of pt_len2)}}
 
 test ffi-5.5 {callbacks call a compiled tjit::proc directly} -constraints ffitest -body {
     namespace eval ::ffd {
-        tjit::ccallback binop {a:int64 b:int64} int64
-        tjit::ccallback dfn {acc:double i:int} double
-        tjit::cfunc ft fold {f:callback.binop n:int} int64
-        tjit::cfunc ft dfold {f:callback.dfn n:int} double
+        tjit::ffi::callback binop {a:int64 b:int64} int64
+        tjit::ffi::callback dfn {acc:double i:int} double
+        tjit::ffi::func ft fold {f:callback.binop n:int} int64
+        tjit::ffi::func ft dfold {f:callback.dfn n:int} double
         tjit::proc add {a:int b:int} int { expr {$a + $b} }
         tjit::proc untyped {a b} { expr {$a + $b} }
         tjit::proc half {acc:double i:int} double { expr {$acc + $i / 2.0} }
@@ -363,8 +363,8 @@ test ffi-5.5 {callbacks call a compiled tjit::proc directly} -constraints ffites
 
 test ffi-5.6 {a struct by value to libm: cabs (msvcrt: _cabs)} -constraints libm -body {
     namespace eval ::ffz {
-        tjit::cstruct complex {x:double y:double}
-        tjit::cfunc m [expr {$::tcl_platform(platform) eq "windows" ? {_cabs cabs} : "cabs"}] {z:struct.complex:byval} double
+        tjit::ffi::struct complex {x:double y:double}
+        tjit::ffi::func m [expr {$::tcl_platform(platform) eq "windows" ? {_cabs cabs} : "cabs"}] {z:struct.complex:byval} double
         tjit::proc f {x:double} double { cabs [dict create x $x y 4.0] }
     }
     list [::ffz::cabs {x 3 y 4}] [::ffz::f 3.0]
@@ -385,8 +385,8 @@ proc sockPair {} {
 
 test ffi-6.1 {sockets: send from a byte array, recv into a buffer cut to the result (retlen), from Tcl and compiled} -constraints {libc unix} -body {
     namespace eval ::ffs {
-        tjit::cfunc c send {fd:int buf:bytes n:size_t flags:int} int64
-        tjit::cfunc c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+        tjit::ffi::func c send {fd:int buf:bytes n:size_t flags:int} int64
+        tjit::ffi::func c recv {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
         tjit::proc echo {from to msg} {
             send $from $msg [string length $msg] 0
             set k [recv $to buf 64 0]
@@ -394,7 +394,7 @@ test ffi-6.1 {sockets: send from a byte array, recv into a buffer cut to the res
         }
     }
     lassign [sockPair] cl sv
-    set cfd [tjit::chanfd $cl write]; set sfd [tjit::chanfd $sv read]
+    set cfd [tjit::net::fd $cl write]; set sfd [tjit::net::fd $sv read]
     set big [string repeat [binary format c* {0 1 2 255}] 4096]
     set r {}
     lappend r [::ffs::send $cfd abc 3 0] [::ffs::recv $sfd b 100000 0] $b
@@ -410,24 +410,24 @@ test ffi-6.1 {sockets: send from a byte array, recv into a buffer cut to the res
     set r
 } -cleanup { namespace delete ::ffs } -result [list 3 3 abc [list 4 [binary format a3c xyz 0]] 1 0 0]
 
-test ffi-6.2 {retlen and tjit::chanfd errors} -constraints {libc unix} -body {
+test ffi-6.2 {retlen and tjit::net::fd errors} -constraints {libc unix} -body {
     set r {}
-    lappend r [catch {tjit::cfunc c strlen {s:bytes[4]:out:retlen} double} m] $m
-    lappend r [catch {tjit::cfunc c strlen {s:int:retlen} int} m] $m
+    lappend r [catch {tjit::ffi::func c strlen {s:bytes[4]:out:retlen} double} m] $m
+    lappend r [catch {tjit::ffi::func c strlen {s:int:retlen} int} m] $m
     lassign [sockPair] cl sv
     puts -nonewline $cl abcdef
     read $sv 1
-    lappend r [catch {tjit::chanfd $sv read} m o] [dict get $o -errorcode]
-    lappend r [catch {tjit::chanfd nosuchchan} m] $m
+    lappend r [catch {tjit::net::fd $sv read} m o] [dict get $o -errorcode]
+    lappend r [catch {tjit::net::fd nosuchchan} m] $m
     set f [open [info script] r]
-    lappend r [catch {tjit::chanfd $f write} m] [string map [list $f F] $m]
+    lappend r [catch {tjit::net::fd $f write} m] [string map [list $f F] $m]
     close $f; close $cl; close $sv
     set r
-} -result {1 {retlen needs an integer result (strlen)} 1 {retlen is for output buffers, bytes[LEN]:out (s of strlen)} 1 {TJIT FFI BUFFERED} 1 {can not find channel named "nosuchchan"} 1 {channel "F" wasn't opened for writing}}
+} -result {1 {retlen needs an integer result (strlen)} 1 {retlen is for output buffers, bytes[LEN]:out (s of strlen)} 1 {TJIT NET BUFFERED} 1 {can not find channel named "nosuchchan"} 1 {channel "F" wasn't opened for writing}}
 
 test ffi-6.3 {sendfile: a file to a socket without passing through Tcl} -constraints {libc linux} -body {
-    tjit::cfunc c {sendfile ::ffs_sendfile} {out:int in:int off:pointer n:size_t} int64
-    tjit::cfunc c {recv ::ffs_recv} {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
+    tjit::ffi::func c {sendfile ::ffs_sendfile} {out:int in:int off:pointer n:size_t} int64
+    tjit::ffi::func c {recv ::ffs_recv} {fd:int buf:bytes[n]:out:retlen n:size_t flags:int} int64
     set fh [file tempfile path]
     fconfigure $fh -translation binary
     puts -nonewline $fh [string repeat "0123456789" 20000]
@@ -436,17 +436,17 @@ test ffi-6.3 {sendfile: a file to a socket without passing through Tcl} -constra
     set fh [open $path rb]
     set sent 0; set got ""
     while {$sent < 200000} {
-        set w [::ffs_sendfile [tjit::chanfd $cl write] [tjit::chanfd $fh] NULL [expr {200000 - $sent}]]
+        set w [::ffs_sendfile [tjit::net::fd $cl write] [tjit::net::fd $fh] NULL [expr {200000 - $sent}]]
         if {$w <= 0} break
         incr sent $w
         # drain as we go: the socket buffer is smaller than the file
         while {1} {
-            set k [::ffs_recv [tjit::chanfd $sv read] p 65536 64]
+            set k [::ffs_recv [tjit::net::fd $sv read] p 65536 64]
             if {$k <= 0} break
             append got $p
         }
     }
-    while {[string length $got] < 200000} { ::ffs_recv [tjit::chanfd $sv read] p 65536 0; append got $p }
+    while {[string length $got] < 200000} { ::ffs_recv [tjit::net::fd $sv read] p 65536 0; append got $p }
     close $fh; close $cl; close $sv; file delete $path
     list $sent [string length $got] [string range $got 199990 end]
 } -cleanup { rename ::ffs_sendfile ""; rename ::ffs_recv "" } -result {200000 200000 0123456789}
@@ -454,8 +454,8 @@ test ffi-6.3 {sendfile: a file to a socket without passing through Tcl} -constra
 test ffi-6.4 {send from a vec at an offset, recv into a vec at an offset (into), from Tcl and compiled} -constraints {libc unix} -body {
     namespace eval ::ffv {
         namespace import ::tjit::data::vec
-        tjit::cfunc c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
-        tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+        tjit::ffi::func c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
+        tjit::ffi::func c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
         # the whole message, two bytes at a time, each at its offset
         tjit::proc relay {from to data} {
             set b [vec new byte [vec len $data]]
@@ -469,7 +469,7 @@ test ffi-6.4 {send from a vec at an offset, recv into a vec at an offset (into),
         }
     }
     lassign [sockPair] cl sv
-    set cfd [tjit::chanfd $cl write]; set sfd [tjit::chanfd $sv read]
+    set cfd [tjit::net::fd $cl write]; set sfd [tjit::net::fd $sv read]
     set r {}
     set out [::tjit::data::vec from uint8 {0 0 72 105 33}]
     lappend r [::ffv::send $cfd $out 2 3 0]
@@ -487,7 +487,7 @@ test ffi-6.4 {send from a vec at an offset, recv into a vec at an offset (into),
 test ffi-6.5 {into and offset: numeric arrays, range checks, declaration errors} -constraints libc -body {
     namespace eval ::ffw {
         namespace import ::tjit::data::vec
-        tjit::cfunc c {memcpy cpy} {dst:int32[2]:into doff:offset.dst src:int32[2] soff:offset.src n:size_t} pointer
+        tjit::ffi::func c {memcpy cpy} {dst:int32[2]:into doff:offset.dst src:int32[2] soff:offset.src n:size_t} pointer
         tjit::proc twice {d s} {
             cpy d 0 $s 1 8
             cpy d 2 $s 0 8
@@ -513,7 +513,7 @@ test ffi-6.5 {into and offset: numeric arrays, range checks, declaration errors}
         {d:bytes[4]:out o:offset.d}
         {o:offset.d:out d:bytes}
     } {
-        lappend r [catch {tjit::cfunc c {memset ::ffw::bad} $decl int} m] $m
+        lappend r [catch {tjit::ffi::func c {memset ::ffw::bad} $decl int} m] $m
     }
     set r
 } -cleanup { namespace delete ::ffw } -result {{0 8 9 0} {2 3 1 2} 1 {offset 3 + length 2 out of range for dst (4 elements)} {TJIT VEC RANGE} {0 8 9 0} 1 {offset 1 + length 2 out of range for src (2 elements)} 1 {dst must be a vec of int32, got a vec of double} double 1 {can't read "nosuch": no such variable} 1 {retlen is for output buffers, bytes[LEN]:out (d of memset)} 1 {into parameter d of memset must be bytes[LEN] or an array of numbers, T[LEN]} 1 {into array d of memset needs a length, T[LEN]} 1 {offset o of memset: no parameter nosuch} 1 {offset o of memset: d must be a bytes or numeric T[] input, or an into parameter} 1 {d of memset has two offsets} 1 {offset o of memset: d must be a bytes or numeric T[] input, or an into parameter} 1 {offset o of memset is a plain input, name:offset.PARAM}}
