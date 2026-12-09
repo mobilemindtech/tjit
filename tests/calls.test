@@ -192,6 +192,12 @@ test fb-1.7 {shimmering operands refresh the unicode cache} {
 test fb-1.8 {clock seconds as an int} {
     difftest fb8 {} - { expr {[clock seconds] > 0} } {{}}
 } {}
+test fb-1.8b {clock units: each read compiled the same as Tcl's} {
+    tjit::proc jtclk {} { list [clock seconds] [clock milliseconds] [clock microseconds] }
+    lassign [jtclk] s ms us
+    list [expr {abs($ms / 1000 - $s) <= 1}] [expr {abs($us / 1000 - $ms) <= 1000}] \
+        [expr {abs($ms - [clock milliseconds]) < 5000}]
+} {1 1 1}
 test fb-1.9 {-strict rejects opcodes without C code} {
     compileError fbs {s:string} { string trim $s } -strict
 } {{TJIT COMPILE} {tjit::proc ::ce::fbs::fbs: "strtrim" (no C translation yet, runs ::tcl::string::trim) is not allowed with -strict

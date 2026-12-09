@@ -70,6 +70,42 @@ test vec-1.9 {bytes and frombytes: the memory of the elements} vec {
     list $v [vec type $v] [binary encode hex [vec bytes [vec from uint8 {1 2 255}]]] \
         [vec len [vec frombytes double [vec bytes [vec from double {1.5 2.5}]]]]
 } {{1 65535 256} uint16 0102ff 2}
+test vec-1.9b {bytes of a range of elements, as lrange} vec {
+    set v [vec frombytes uint8 "GET /a HTTP/1.1"]
+    set w [vec from int32 {1 2 3}]
+    binary scan [vec bytes $w 1 end] i* x
+    list [vec bytes $v 4 5] [vec bytes $v end-7 end] [vec bytes $v 5 2] [vec bytes $v -3 2] \
+        [vec bytes $v 10 99] $x [catch {vec bytes $v 1 2 3}]
+} {/a HTTP/1.1 {} GET P/1.1 {2 3} 1}
+test vec-1.9c {bytes compiled: integer and end-relative indices, errors} -constraints vec -body {
+    tjit::proc jtvb {v a:int b:int} {
+        list [vec bytes $v $a $b] [vec bytes $v $a] [vec bytes $v end-2 end] [vec bytes $v] \
+            [vec bytes $v -5 $b] [vec bytes $v $b $a]
+    }
+    set v [vec frombytes uint8 "GET /a HTTP/1.1"]
+    list [jtvb $v 4 5] [binary encode hex [lindex [jtvb [vec from int16 {1 2 3}] 1 1] 0]] \
+        [catch {jtvb notavec 0 1} e] $e [tjit::report jtvb]
+} -result {{/a {/a HTTP/1.1} 1.1 {GET /a HTTP/1.1} {GET /a} {}} 0200 1 {expected a vec (a list of numbers) but got "notavec"} {module :: return obj calls {} escapes 0}}
+test vec-1.9d {find an element, search bytes: in a range, as lrange; -1 when absent} vec {
+    set v [vec frombytes uint8 "GET /a HTTP/1.1\r\nHost: x\r\n\r\n"]
+    set w [vec from int32 {5 -1 7 5 300}]
+    set d [vec from double {1.5 2 -3}]
+    list [vec find $v 32] [vec find $v 32 4] [vec find $v 32 4 9] [vec find $v 256] [vec find $w 5 1] \
+        [vec find $w 300] [vec find $w 2.5] [vec find $d 2] [vec find $d 1.5] [vec find $w 5 end-1 end] \
+        [vec search $v "\r\n"] [vec search $v "\r\n\r\n"] [vec search $v "\r\n" 17] [vec search $v HTTP 0 9] \
+        [vec search $v HTTP 0 10] [vec search $v {} 3] [vec search $v zz] \
+        [catch {vec search $w a} e] $e [catch {vec find $v x} e] $e
+} {3 6 6 -1 3 4 -1 1 0 3 15 24 24 -1 7 3 -1 1 {vec search needs a byte vector (int8 or uint8), not int32} 1 {expected integer but got "x"}}
+test vec-1.9e {find and search compiled} -constraints vec -body {
+    tjit::proc jtfs {v w a:int b:int} {
+        list [vec find $v 32] [vec find $v 32 $a] [vec find $v 32 $a $b] [vec find $w 5 1] [vec find $w 5 end-1 end] \
+            [vec search $v "\r\n"] [vec search $v "\r\n\r\n" 0 [expr {[vec len $v] - 1}]] \
+            [vec search $v HTTP 0 $b] [vec search $v HTTP $a end]
+    }
+    set v [vec frombytes uint8 "GET /a HTTP/1.1\r\nHost: x\r\n\r\n"]
+    set w [vec from int32 {5 -1 7 5 300}]
+    list [jtfs $v $w 4 9] [jtfs $v $w 4 10] [catch {jtfs $w $w 0 1} e] $e [tjit::report jtfs]
+} -result {{3 6 6 3 3 15 24 -1 7} {3 6 6 3 3 15 24 7 7} 1 {vec search needs a byte vector (int8 or uint8), not int32} {module :: return obj calls {} escapes 0}}
 test vec-1.10 {from another vector converts the elements} vec {
     set d [vec from double {1.9 -2.7 3}]
     set i [vec from int32 $d]
@@ -130,7 +166,7 @@ test vec-3.3 {not a vector} vec {
 test vec-3.4 {bad type, length, subcommand, arguments} vec {
     list [catch {vec new foo 1} m] $m [catch {vec new int8 -1} m] $m \
         [catch {vec frob} m] $m [catch {vec get} m] $m [catch {vec frombytes int32 abc} m] $m
-} {1 {bad vec type "foo": must be int8, uint8, int16, uint16, int32, uint32, int64, float, double, byte, int, or uint} 1 {negative vec length -1} 1 {bad subcommand "frob": must be new, from, get, set, len, type, push, list, fill, resize, bytes, or frombytes} 1 {wrong # args: should be "vec get vec index"} 1 {3 bytes are not a whole number of int32 elements}}
+} {1 {bad vec type "foo": must be int8, uint8, int16, uint16, int32, uint32, int64, float, double, byte, int, or uint} 1 {negative vec length -1} 1 {bad subcommand "frob": must be new, from, get, set, len, type, push, list, fill, resize, bytes, frombytes, find, or search} 1 {wrong # args: should be "vec get vec index"} 1 {3 bytes are not a whole number of int32 elements}}
 test vec-3.5 {set and push on an unset variable} vec {
     unset -nocomplain nov
     list [catch {vec set nov 0 1} m] $m [catch {vec push nov 1} m] $m

@@ -67,7 +67,7 @@ proc ::tjit::analyze::Fallback {op a} {
             }
         }
         clockRead {
-            set u [lindex {clicks milliseconds microseconds seconds} [lindex $a 0]]
+            set u [lindex {clicks microseconds milliseconds seconds} [lindex $a 0]]
             if {$u eq ""} { return "" }
             list 0 ::tcl::clock::$u int
         }
@@ -716,6 +716,8 @@ proc ::tjit::analyze::NetForm {sub argv} {
 #   {call FQ}         tjit::proc of the same module: direct C call
 #   {xcall FQ}        tjit::proc of another module: through its Tcl command
 #   {escape NAME}     any other command: Tcl_EvalObjv (NAME "" if computed)
+#   {escape NAME "" FQ}  one that only uses its arguments' values (Frameless):
+#                     called by its full name FQ, with no frame pushed
 proc ::tjit::analyze::resolve {P pc name registry argv} {
     if {[regexp {^(?:::)?tcl::mathfunc::(\w+)$} $name -> fn]} {
         variable float1; variable float2
@@ -754,7 +756,7 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
         if {[llength [info commands $c]]} {
             # typed vectors (§53): get/len/set/push compiled inline
             if {[namespace origin $c] eq "::tjit::data::vec" && [llength $argv]
-                    && [HasA [lindex $argv 0] text] && [A [lindex $argv 0] text] in {get len set push}} {
+                    && [HasA [lindex $argv 0] text] && [A [lindex $argv 0] text] in {get len set push bytes find search}} {
                 set vsub [A [lindex $argv 0] text]
                 set vn [expr {$vsub in {set push} && [llength $argv] > 1 && [HasA [lindex $argv 1] text]
                     ? [A [lindex $argv 1] text] : ""}]
@@ -774,7 +776,47 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
     set vcmd [expr {[lindex $fc 1] eq "binscan" ? "binary" : [lindex $fc 1]}]
     if {[lindex $fc 0] eq "vform" && $c ni [list ::$vcmd ::tcl::binary::scan]} { set fc "" }
     Strict $P $pc "call out to Tcl command \"$name\""
+    if {$fc eq ""} {
+        set fq [Frameless $cands $argv]
+        if {$fq ne ""} { return [list escape $name "" $fq] }
+    }
     return [list escape $name $fc]
+}
+
+# Commands that only use the values of their arguments -- no variable, no
+# namespace, no script of the caller -- need no frame of the proc's
+# namespace to run in: called by their full name, directly (jt_escape), not
+# through jt_call_ns.  The name as resolved now (cands: the candidates of
+# resolve), or "" if it is not one of them.
+proc ::tjit::analyze::Frameless {cands argv} {
+    set fq ""
+    foreach c $cands { if {[llength [info commands $c]]} { set fq [namespace origin $c]; break } }
+    if {$fq eq ""} { return "" }
+    set sub [expr {[llength $argv] && [HasA [lindex $argv 0] text] ? [A [lindex $argv 0] text] : "?"}]
+    set lit [lmap a $argv {expr {[HasA $a text] ? [A $a text] : "?"}}]
+    switch -glob -- $fq {
+        ::tcl::string::* - ::tcl::encoding::convertto - ::tcl::encoding::convertfrom
+        - ::format - ::join - ::split - ::concat - ::list - ::lrange - ::lreverse - ::lrepeat
+        - ::llength - ::lindex - ::linsert - ::lreplace - ::lsearch
+        - ::tcl::clock::milliseconds - ::tcl::clock::microseconds - ::tcl::clock::seconds - ::tcl::clock::clicks
+        - ::tcl::dict::get - ::tcl::dict::exists - ::tcl::dict::getdef - ::tcl::dict::keys - ::tcl::dict::values
+        - ::tcl::dict::size - ::tcl::dict::create - ::tcl::dict::merge - ::tcl::dict::remove - ::tcl::dict::replace {
+            return $fq
+        }
+        ::scan {
+            # without variable names (those are mirrored, never here)
+            if {[llength $argv] == 2} { return $fq }
+        }
+        ::lsort {
+            # a -command runs a script, named in the caller's namespace
+            if {"?" ni [lrange $lit 0 end-1] && "-command" ni $lit} { return $fq }
+        }
+        ::tjit::data::vec {
+            # the value forms (set, push, fill, resize name a variable)
+            if {$sub in {new from get len type list bytes frombytes find search}} { return $fq }
+        }
+    }
+    return ""
 }
 
 proc ::tjit::analyze::Strict {P pc what} {
@@ -1833,10 +1875,27 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                         set vargv [lrange $words 2 end]
                         set vnargs [llength $vargv]
                         if {($vsub eq "get" && $vnargs != 2) || ($vsub eq "len" && $vnargs != 1)
-                                || ($vsub eq "set" && $vnargs != 3) || ($vsub eq "push" && $vnargs < 2)} {
-                            Err $P $pc "wrong # args: should be \"vec [dict get {get {get vec index} len {len vec} set {set varName index value} push {push varName value ?value ...?}} $vsub]\""
+                                || ($vsub eq "set" && $vnargs != 3) || ($vsub eq "push" && $vnargs < 2)
+                                || ($vsub eq "bytes" && ($vnargs < 1 || $vnargs > 3))
+                                || ($vsub in {find search} && ($vnargs < 2 || $vnargs > 4))} {
+                            Err $P $pc "wrong # args: should be \"vec [dict get {get {get vec index} len {len vec} set {set varName index value} push {push varName value ?value ...?} bytes {bytes vec ?first? ?last?} find {find vec value ?first? ?last?} search {search vec bytes ?first? ?last?}} $vsub]\""
                         }
                         switch -- $vsub {
+                            find - search {
+                                needStr $P $pc [lindex $vargv 0] "vec $vsub"
+                                if {$vsub eq "search" || [K [lindex $vargv 1]] ne "int"} { needStr $P $pc [lindex $vargv 1] "vec $vsub value" }
+                                foreach vx [lrange $vargv 2 end] {
+                                    if {[K $vx] ni {int obj char}} { needStr $P $pc $vx "vec $vsub index" }
+                                }
+                                lappend stack [V int]
+                            }
+                            bytes {
+                                needStr $P $pc [lindex $vargv 0] "vec bytes"
+                                foreach vx [lrange $vargv 1 end] {
+                                    if {[K $vx] ni {int obj char}} { needStr $P $pc $vx "vec bytes index" }
+                                }
+                                lappend stack [V obj]
+                            }
                             get {
                                 needStr $P $pc [lindex $vargv 0] "vec get"
                                 if {[K [lindex $vargv 1]] ni {int obj char}} { needStr $P $pc [lindex $vargv 1] "vec get index" }

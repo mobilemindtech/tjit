@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- `vec bytes VEC ?FIRST? ?LAST?`: the bytes of a range of elements, as
+  `lrange` (a field of a receive buffer, without copying the rest);
+  compiled to a direct call.
+- `vec find VEC VALUE ?FIRST? ?LAST?` and `vec search VEC BYTES ?FIRST?
+  ?LAST?`: the first element equal to a value, the first occurrence of a
+  byte string (byte vectors), -1 if none; scanned in C (`memchr`),
+  compiled to direct calls.
+- Faster variable access in compiled code: a namespace or global variable
+  (`variable`, `global`) is looked up once per thread, not on every call
+  (it is looked up again if its namespace is deleted); an element of such
+  an array is found in the array's table directly. Ten `variable`s cost
+  ~1.1 µs per call instead of ~2.9.
+- Commands that only use their arguments' values (`string`, `list`,
+  `lindex`, `format`, `join`, `split`, `encoding convertto/convertfrom`,
+  value forms of `dict` and `vec`, `clock seconds/milliseconds/...`) are
+  called directly from compiled code, without pushing a frame of the
+  proc's namespace.
+- `tjit::net::sendtimeout CHAN ?MS?`: `sendall` and `sendfile` fail with
+  `ETIMEDOUT` when the socket takes nothing for that long (they waited
+  for ever).
+- Fixed: compiled code in several threads at once could corrupt memory
+  (the empty value and the one-character values the runtime caches were
+  shared by all threads; now one set per thread). Test suite `threads`.
+- Fixed: `clock milliseconds` and `clock microseconds` were swapped in
+  compiled code.
+- Comparing a number from a vector (or another value of unknown type) with
+  an integer is inline when both are integers.
+- `examples/httpd.tcl`: a multi-threaded, event-driven HTTP/1.1 server:
+  keep-alive, pipelining, chunked request bodies, `Expect: 100-continue`,
+  non-blocking answers, idle/request/send timeouts, SO_REUSEPORT listeners
+  per thread; the receive buffer and parse offsets in vecs, reused per
+  connection.
 - **FFI commands in `::tjit::ffi`**: `tjit::clib`, `cfunc`, `cstruct`,
   `cunion`, `ccallback` and `pointer` are now `tjit::ffi::lib`, `func`,
   `struct`, `union`, `callback` and `pointer` (exported, for

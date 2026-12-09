@@ -194,6 +194,7 @@ tjit::net::recv channel varName offset length ?-peek? ?-dontwait? ?-grow?
 tjit::net::send channel data offset length ?-dontwait?
 tjit::net::sendall channel data ?offset? ?length?
 tjit::net::sendfile channel file offset length
+tjit::net::sendtimeout channel ?ms?
 ```
 
 Socket I/O between a socket and a typed vector or byte array, with no copy

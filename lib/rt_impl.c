@@ -178,8 +178,10 @@ JT_FN int jt_err_depth(Tcl_Interp *interp) {
     Tcl_SetErrorCode(interp, "TCL", "LIMIT", "STACK", (char *)NULL);
     return TCL_ERROR;
 }
-JT_DATA Tcl_Obj *jt_empty_o;
-JT_DATA Tcl_Obj *jt_chr[128];
+/* cached values, one set per thread: a Tcl_Obj belongs to its thread, and
+ * shared by two, their reference counts race (libjtmir is shared) */
+static _Thread_local Tcl_Obj *jt_empty_o;
+static _Thread_local Tcl_Obj *jt_chr[128];
 
 JT_FN Tcl_Obj *jt_empty(void) {
     if (!jt_empty_o) { jt_empty_o = Tcl_NewObj(); Tcl_IncrRefCount(jt_empty_o); }
@@ -355,9 +357,11 @@ JT_FN void jt_append_char(Tcl_Obj *r, Tcl_WideInt c) {
 }
 
 JT_FN void jt_append_int(Tcl_Obj *r, Tcl_WideInt w) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%lld", (long long)w);
-    Tcl_AppendToObj(r, buf, n);
+    char buf[24], *p = buf + sizeof buf;
+    unsigned long long u = w < 0 ? 0ULL - (unsigned long long)w : (unsigned long long)w;
+    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    if (w < 0) *--p = '-';
+    Tcl_AppendToObj(r, p, (Tcl_Size)(buf + sizeof buf - p));
 }
 
 JT_FN void jt_append_dbl(Tcl_Obj *r, double d) {
@@ -675,12 +679,49 @@ JT_FN Tcl_Obj *jt_tv_get(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, const
  * exit or when the local is linked again.  JT_BYNAME: the name is used
  * (an array element, no internal stubs). */
 #define JT_BYNAME ((void *)1)
-static void *jt_tv_ref(Tcl_Interp *interp, Tcl_Obj *name) {
-    JtLookupFn *look = JT_LOOKUPVAR;
+/* Absolute names (variable, global: "::ns::x") name the same variable from
+ * any frame: resolved once per thread and interpreter, the variable kept
+ * here (a reference of the cache's own, and one on the name, whose address
+ * is the key and so is never reused while cached).  A variable of a deleted
+ * namespace (VAR_DEAD_HASH), or one made an upvar link since, is looked up
+ * again. */
+#define JT_VAR_LINK 0x2
+#define JT_VAR_DEAD_HASH 0x8
+JT_FN void jt_tv_unref(void *p);
+typedef struct { Tcl_Interp *interp; JtVar *var; } JtVarCache;
+static _Thread_local Tcl_HashTable *jt_varcache;
+static JtVar *jt_tv_look(Tcl_Interp *interp, Tcl_Obj *name) {
     JtVar *v, *arr = NULL;
-    if (!look || !JT_PTRGETVAR || !JT_PTRSETVAR || !JT_CLEANUPVAR) return JT_BYNAME;
-    v = look(interp, name, NULL, 0, "access", 1, 1, &arr);
-    if (!v || arr) return JT_BYNAME;
+    v = JT_LOOKUPVAR(interp, name, NULL, 0, "access", 1, 1, &arr);
+    return v && !arr ? v : NULL;
+}
+static void *jt_tv_ref(Tcl_Interp *interp, Tcl_Obj *name) {
+    JtVar *v;
+    if (!JT_LOOKUPVAR || !JT_PTRGETVAR || !JT_PTRSETVAR || !JT_CLEANUPVAR) return JT_BYNAME;
+    if (name->bytes && name->bytes[0] == ':' && name->bytes[1] == ':') {
+        Tcl_HashEntry *h;
+        JtVarCache *c;
+        int isNew;
+        if (!jt_varcache) { jt_varcache = Tcl_Alloc(sizeof(Tcl_HashTable)); Tcl_InitHashTable(jt_varcache, TCL_ONE_WORD_KEYS); }
+        h = Tcl_CreateHashEntry(jt_varcache, (const char *)name, &isNew);
+        if (isNew) {
+            c = Tcl_Alloc(sizeof(JtVarCache)); c->interp = NULL; c->var = NULL;
+            Tcl_SetHashValue(h, c); Tcl_IncrRefCount(name);
+        } else c = Tcl_GetHashValue(h);
+        v = c->var;
+        if (!v || c->interp != interp || (v->flags & (JT_VAR_LINK | JT_VAR_DEAD_HASH))) {
+            if (v) { c->var = NULL; jt_tv_unref(v); }
+            v = jt_tv_look(interp, name);
+            if (!v) return JT_BYNAME;
+            if (v->flags & JT_VAR_IN_HASHTABLE) {
+                ((JtVarInHash *)v)->refCount++;
+                c->interp = interp; c->var = v;
+            }
+        }
+    } else {
+        v = jt_tv_look(interp, name);
+        if (!v) return JT_BYNAME;
+    }
     if (v->flags & JT_VAR_IN_HASHTABLE) ((JtVarInHash *)v)->refCount++;
     return v;
 }
@@ -742,6 +783,43 @@ JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj 
  * (borrowed), or NULL with an error */
 JT_FN Tcl_Obj *jt_tv_set(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *v, int flags, const char *local) {
     Tcl_Obj *r = Tcl_ObjSetVar2(interp, name, elem, v, flags | TCL_LEAVE_ERR_MSG);
+    if (!r) jt_tv_fixerr(interp, name, local);
+    return r;
+}
+
+/* An element of the array a link names: the array resolved once (vp, as
+ * for a scalar, jt_tv_ref), the element found in its table (Tcl 9's
+ * VarInHash / TclVarHashTable layout: the Var, its refCount, then the hash
+ * entry; the table first) and read or written through TclPtrGetVar /
+ * TclPtrSetVar, which run the traces.  Anything else -- not an array (yet),
+ * no such element, a variable of a deleted namespace, an upvar link, a
+ * compiled caller's slot -- by name, as before. */
+#define JT_VAR_ARRAY 0x1
+typedef struct { JtVar var; Tcl_Size refCount; Tcl_HashEntry entry; } JtVarInHashE;
+static JtVar *jt_tv_elem(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *elem) {
+    JtVar *a;
+    Tcl_HashEntry *h;
+    if (!*vp) *vp = jt_tv_ref(interp, name);
+    if (*vp == JT_BYNAME || JT_ISCREF(*vp)) return NULL;
+    a = *vp;
+    if ((a->flags & (JT_VAR_ARRAY | JT_VAR_LINK | JT_VAR_DEAD_HASH)) != JT_VAR_ARRAY || !a->value) return NULL;
+    h = Tcl_FindHashEntry((Tcl_HashTable *)a->value, (const char *)elem);
+    return h ? (JtVar *)((char *)h - offsetof(JtVarInHashE, entry)) : NULL;
+}
+JT_FN Tcl_Obj *jt_tv_eget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *elem, const char *local) {
+    JtVar *e = jt_tv_elem(interp, vp, name, elem);
+    Tcl_Obj *r;
+    if (!e) return jt_tv_get(interp, name, elem, local);
+    r = JT_PTRGETVAR(interp, e, *vp, name, elem, TCL_LEAVE_ERR_MSG);
+    if (!r) { jt_tv_fixerr(interp, name, local); return NULL; }
+    Tcl_IncrRefCount(r);
+    return r;
+}
+JT_FN Tcl_Obj *jt_tv_eset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *v, int flags, const char *local) {
+    JtVar *e = jt_tv_elem(interp, vp, name, elem);
+    Tcl_Obj *r;
+    if (!e) return jt_tv_set(interp, name, elem, v, flags, local);
+    r = JT_PTRSETVAR(interp, e, *vp, name, elem, v, flags | TCL_LEAVE_ERR_MSG);
     if (!r) jt_tv_fixerr(interp, name, local);
     return r;
 }
@@ -3285,20 +3363,107 @@ static int jt_vec_argn(Tcl_Interp *interp, Tcl_Obj *o, Tcl_WideInt *n) {
     return Tcl_GetWideIntFromObj(interp, o, n);
 }
 
+/* the range of elements A..B of a vec (as lrange: clamped; *b < *a when
+ * empty): n the number of indices given, each an object (ao, bo) or, when
+ * that is NULL, an integer (aw, bw) */
+static int jt_vec_span(Tcl_Interp *interp, const JtVec *v, int n, Tcl_Obj *ao, Tcl_WideInt aw,
+                       Tcl_Obj *bo, Tcl_WideInt bw, Tcl_Size *a, Tcl_Size *b) {
+    *a = 0; *b = v->len - 1;
+    if (n > 0) {
+        if (ao) { if (Tcl_GetIntForIndex(interp, ao, v->len - 1, a) != TCL_OK) return TCL_ERROR; }
+        else *a = aw < 0 ? -1 : aw > v->len ? v->len : (Tcl_Size)aw;
+    }
+    if (n > 1) {
+        if (bo) { if (Tcl_GetIntForIndex(interp, bo, v->len - 1, b) != TCL_OK) return TCL_ERROR; }
+        else *b = bw < 0 ? -1 : bw > v->len ? v->len : (Tcl_Size)bw;
+    }
+    if (*a < 0) *a = 0;
+    if (*b > v->len - 1) *b = v->len - 1;
+    return TCL_OK;
+}
+
+/* vec bytes V ?A? ?B?: the bytes of elements A..B (as lrange).  A new
+ * object, or NULL with an error */
+JT_FN Tcl_Obj *jt_vec_bytes(Tcl_Interp *interp, Tcl_Obj *o, int n, Tcl_Obj *ao, Tcl_WideInt aw,
+                            Tcl_Obj *bo, Tcl_WideInt bw) {
+    JtVec *v = jt_vec_of(interp, o);
+    Tcl_Size a, b;
+    if (!v || jt_vec_span(interp, v, n, ao, aw, bo, bw, &a, &b) != TCL_OK) return NULL;
+    return b < a ? Tcl_NewByteArrayObj(NULL, 0)
+                 : Tcl_NewByteArrayObj(v->data + a * v->esize, (b - a + 1) * v->esize);
+}
+
+/* vec find V X ?A? ?B?: the index of the first element equal to the
+ * number X in A..B; vec search V BYTES ?A? ?B? (a byte vector): where the
+ * byte sequence BYTES first lies whole in A..B.  -1 when none.  The needle
+ * is an object (xo) or, when that is NULL, the integer xw.  TCL_OK with
+ * *res, or TCL_ERROR */
+JT_FN int jt_vec_find(Tcl_Interp *interp, Tcl_Obj *o, int search, Tcl_Obj *xo, Tcl_WideInt xw, int n,
+                      Tcl_Obj *ao, Tcl_WideInt aw, Tcl_Obj *bo, Tcl_WideInt bw, Tcl_WideInt *res) {
+    JtVec *v = jt_vec_of(interp, o);
+    Tcl_Size a, b, i;
+    *res = -1;
+    if (!v || jt_vec_span(interp, v, n, ao, aw, bo, bw, &a, &b) != TCL_OK) return TCL_ERROR;
+    if (search) {
+        const unsigned char *nd, *p, *end;
+        Tcl_Size nl;
+        if (v->code != JT_E_U8 && v->code != JT_E_I8) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("vec search needs a byte vector (int8 or uint8), not %s",
+                                                   jt_vec_names[v->code]));
+            return TCL_ERROR;
+        }
+        if (!(nd = Tcl_GetBytesFromObj(interp, xo, &nl))) return TCL_ERROR;
+        if (b < a || nl > b - a + 1) return TCL_OK;
+        if (nl == 0) { *res = a; return TCL_OK; }
+        /* memchr for the first byte, then compare the rest */
+        p = v->data + a;
+        end = v->data + b + 1 - nl;          /* the last place it can start */
+        while (p <= end && (p = memchr(p, nd[0], (size_t)(end - p + 1)))) {
+            if (memcmp(p + 1, nd + 1, (size_t)nl - 1) == 0) { *res = p - v->data; return TCL_OK; }
+            p++;
+        }
+        return TCL_OK;
+    } else {
+        Tcl_WideInt w = xw, e;
+        double d = 0, f;
+        int t = 0;
+        if (xo && (t = jt_vec_num(interp, xo, v->code, &w, &d)) < 0) {
+            /* an integer vector and a non-integer number: no element equals it */
+            double dd;
+            if (JT_VEC_ISF(v->code) || Tcl_GetDoubleFromObj(NULL, xo, &dd) != TCL_OK) return TCL_ERROR;
+            Tcl_ResetResult(interp);
+            return TCL_OK;
+        }
+        if (JT_VEC_ISF(v->code) && !xo) { t = 1; d = (double)xw; }
+        if ((v->code == JT_E_U8 || v->code == JT_E_I8) && !t) {
+            const unsigned char *p;
+            if (v->code == JT_E_U8 ? (w < 0 || w > 255) : (w < -128 || w > 127)) return TCL_OK;
+            if (b >= a && (p = memchr(v->data + a, (unsigned char)w, (size_t)(b - a + 1)))) *res = p - v->data;
+            return TCL_OK;
+        }
+        for (i = a; i <= b; i++) {
+            if (jt_vec_rd(v, i, &e, &f)) { if (f == (t ? d : (double)w)) { *res = i; break; } }
+            else if (t ? (double)e == d : e == w) { *res = i; break; }
+        }
+        return TCL_OK;
+    }
+}
+
 static int jt_vec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
     static const char *const subs[] = {
         "new", "from", "get", "set", "len", "type", "push", "list", "fill",
-        "resize", "bytes", "frombytes", NULL
+        "resize", "bytes", "frombytes", "find", "search", NULL
     };
     enum { V_NEW, V_FROM, V_GET, V_SET, V_LEN, V_TYPE, V_PUSH, V_LIST, V_FILL,
-           V_RESIZE, V_BYTES, V_FROMBYTES };
+           V_RESIZE, V_BYTES, V_FROMBYTES, V_FIND, V_SEARCH };
     static const char *const usage[] = {
         "new type n ?value?", "from type list", "get vec index", "set varName index value",
         "len vec", "type vec", "push varName value ?value ...?", "list vec",
-        "fill varName value ?first? ?last?", "resize varName n", "bytes vec", "frombytes type bytes"
+        "fill varName value ?first? ?last?", "resize varName n", "bytes vec ?first? ?last?", "frombytes type bytes",
+        "find vec value ?first? ?last?", "search vec bytes ?first? ?last?"
     };
-    static const int nmin[] = {4, 4, 4, 5, 3, 3, 4, 3, 4, 4, 3, 4};
-    static const int nmax[] = {5, 4, 4, 5, 3, 3, -1, 3, 6, 4, 3, 4};
+    static const int nmin[] = {4, 4, 4, 5, 3, 3, 4, 3, 4, 4, 3, 4, 4, 4};
+    static const int nmax[] = {5, 4, 4, 5, 3, 3, -1, 3, 6, 4, 5, 4, 6, 6};
     int sub, code, t;
     JtVec *v;
     Tcl_Obj *o;
@@ -3371,9 +3536,15 @@ static int jt_vec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *cons
         Tcl_SetObjResult(interp, l);
         return TCL_OK;
     }
+    case V_FIND: case V_SEARCH:
+        if (jt_vec_find(interp, objv[2], sub == V_SEARCH, objv[3], 0, (int)objc - 4,
+                        objc > 4 ? objv[4] : NULL, 0, objc > 5 ? objv[5] : NULL, 0, &n) != TCL_OK) return TCL_ERROR;
+        Tcl_SetObjResult(interp, Tcl_NewWideIntObj(n));
+        return TCL_OK;
     case V_BYTES:
-        if (!(v = jt_vec_of(interp, objv[2]))) return TCL_ERROR;
-        Tcl_SetObjResult(interp, Tcl_NewByteArrayObj(v->data, v->len * v->esize));
+        if (!(o = jt_vec_bytes(interp, objv[2], (int)objc - 3, objc > 3 ? objv[3] : NULL, 0,
+                               objc > 4 ? objv[4] : NULL, 0))) return TCL_ERROR;
+        Tcl_SetObjResult(interp, o);
         return TCL_OK;
     case V_FROMBYTES: {
         Tcl_Size nb;
@@ -3470,6 +3641,7 @@ JT_FN void jt_vec_init(Tcl_Interp *interp) {
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #if defined(__linux__)
 #include <sys/sendfile.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__)
@@ -3489,7 +3661,10 @@ static int jt_net_fd(Tcl_Interp *interp, Tcl_Obj *chan, int dir, int *fd) {
     ClientData h = NULL;
     Tcl_WideInt w;
     int mode;
-    if (Tcl_GetWideIntFromObj(NULL, chan, &w) == TCL_OK) {
+    /* a channel name ("sock5a3f...", "file7") is not parsed as a number */
+    const char *cs = chan->bytes;
+    if ((!cs || (cs[0] >= '0' && cs[0] <= '9') || cs[0] == '-' || cs[0] == '+' || cs[0] == ' ')
+            && Tcl_GetWideIntFromObj(NULL, chan, &w) == TCL_OK) {
         if (w < 0 || w > 0x7fffffff) {
             Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad file descriptor %lld", (long long)w));
             Tcl_SetErrorCode(interp, "TJIT", "NET", "CHANNEL", (char *)NULL);
@@ -3662,11 +3837,19 @@ static ssize_t jt_net_send1(int fd, const unsigned char *p, size_t n, int f) {
     return k;
 }
 /* wait until fd can be written (sendall, sendfile on a non-blocking socket) */
+/* wait until fd takes data: at most its SO_SNDTIMEO (tjit::net::sendtimeout;
+ * 0, the default, is no limit), then -1 with ETIMEDOUT */
 static int jt_net_waitw(int fd) {
     struct pollfd pf;
-    int r;
+    struct timeval tv;
+    socklen_t tl = sizeof tv;
+    int r, ms = -1;
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &tl) == 0 && (tv.tv_sec || tv.tv_usec)) {
+        ms = (int)(tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000);
+    }
     pf.fd = fd; pf.events = POLLOUT; pf.revents = 0;
-    do r = poll(&pf, 1, -1); while (r < 0 && errno == EINTR);
+    do r = poll(&pf, 1, ms); while (r < 0 && errno == EINTR);
+    if (r == 0) { errno = ETIMEDOUT; return -1; }
     return r < 0 ? -1 : 0;
 }
 /* send: LENGTH bytes of DATA from OFFSET; -1 when it would block */
@@ -3797,6 +3980,26 @@ static int jt_net_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *cons
             || jt_net_ints(interp, objv[3], objv[4], &off, &n) != TCL_OK
             || jt_net_sendc(interp, objv[1], objv[2], off, n, flags, &res) != TCL_OK;
         break;
+    case 4: { /* sendtimeout channel ?ms? */
+        int fd;
+        struct timeval tv;
+        socklen_t tl = sizeof tv;
+        Tcl_WideInt ms;
+        if (objc < 2 || objc > 3) { Tcl_WrongNumArgs(interp, 1, objv, "channel ?ms?"); return TCL_ERROR; }
+        if (jt_net_fd(interp, objv[1], 1, &fd) != TCL_OK) return TCL_ERROR;
+        if (objc == 3) {
+            if (Tcl_GetWideIntFromObj(interp, objv[2], &ms) != TCL_OK) return TCL_ERROR;
+            if (ms < 0 || ms > 0x7fffffffLL) {
+                Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad timeout \"%s\": milliseconds, 0 for none", Tcl_GetString(objv[2])));
+                return TCL_ERROR;
+            }
+            tv.tv_sec = (time_t)(ms / 1000); tv.tv_usec = (suseconds_t)(ms % 1000 * 1000);
+            if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) return jt_net_err(interp, "configuring", objv[1]);
+        }
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &tl) != 0) return jt_net_err(interp, "configuring", objv[1]);
+        Tcl_SetObjResult(interp, Tcl_NewWideIntObj((Tcl_WideInt)tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000));
+        return TCL_OK;
+    }
     case 2: /* sendall */
         if (objc < 3 || objc > 5) { Tcl_WrongNumArgs(interp, 1, objv, "channel data ?offset? ?length?"); return TCL_ERROR; }
         off = 0; n = JT_NET_REST;
@@ -3843,7 +4046,8 @@ JT_FN int jt_net_sendfile(Tcl_Interp *interp, Tcl_Obj *chan, Tcl_Obj *file, Tcl_
     return jt_net_sendfilec(interp, chan, file, off, n, res);
 }
 JT_FN void jt_net_init(Tcl_Interp *interp) {
-    static const char *const cmds[] = {"::tjit::net::recv", "::tjit::net::send", "::tjit::net::sendall", "::tjit::net::sendfile"};
+    static const char *const cmds[] = {"::tjit::net::recv", "::tjit::net::send", "::tjit::net::sendall",
+                                       "::tjit::net::sendfile", "::tjit::net::sendtimeout"};
     int i;
-    for (i = 0; i < 4; i++) Tcl_CreateObjCommand2(interp, cmds[i], jt_net_cmd, (void *)(intptr_t)i, NULL);
+    for (i = 0; i < 5; i++) Tcl_CreateObjCommand2(interp, cmds[i], jt_net_cmd, (void *)(intptr_t)i, NULL);
 }

@@ -1,0 +1,38 @@
+# threads.test -- compiled code in several threads at once: the runtime
+# (libjtmir) is shared by them, the values it caches must not be
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint thread [expr {![catch {package require Thread}]}]
+testConstraint mirBackend $::tjit::available
+
+test threads-1.1 {cached empty and one-character values: one set per thread} -constraints {thread mirBackend} -body {
+    set ts {}
+    for {set i 0} {$i < 4} {incr i} {
+        lappend ts [thread::create [string map [list @LIB@ [list [file join $::jt_here .. lib]]] {
+            set auto_path [linsert $auto_path 0 @LIB@]
+            package require tjit
+            tjit::configure -cache ""
+            tjit::proc work {n:int} {
+                set acc 0
+                for {set i 0} {$i < $n} {incr i} {
+                    set s ab
+                    set l [list [string index $s 5] [string index $s 0]]
+                    incr acc [string length $l]
+                }
+                return $acc
+            }
+            tjit::compile
+            thread::wait
+        }]]
+    }
+    set ::thrDone 0
+    foreach t $ts { thread::send -async $t {work 2000000} ::thrRes($t) }
+    trace add variable ::thrRes write {apply {args { incr ::thrDone }}}
+    while {$::thrDone < [llength $ts]} { vwait ::thrDone }
+    lsort -unique [lmap t $ts { set ::thrRes($t) }]
+} -cleanup {
+    foreach t $ts { thread::release $t }
+    unset -nocomplain ::thrRes ::thrDone
+} -result 8000000
+
+cleanupTests

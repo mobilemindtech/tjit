@@ -302,6 +302,8 @@ JT_FN Tcl_Obj *jt_tv_set(Tcl_Interp *interp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_O
  * until jt_tv_unref (*vp: NULL before) */
 JT_FN Tcl_Obj *jt_tv_pget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local);
 JT_FN Tcl_Obj *jt_tv_pset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *v, int flags, const char *local);
+JT_FN Tcl_Obj *jt_tv_eget(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *elem, const char *local);
+JT_FN Tcl_Obj *jt_tv_eset(Tcl_Interp *interp, void **vp, Tcl_Obj *name, Tcl_Obj *elem, Tcl_Obj *v, int flags, const char *local);
 JT_FN void jt_tv_unref(void *p);
 
 /* Variables passed by reference between compiled procedures (design.md
@@ -496,6 +498,10 @@ JT_FN const Tcl_ObjType *jt_vec_type(void);
 JT_FN JtVec *jt_vec_of(Tcl_Interp *interp, Tcl_Obj *o);
 JT_FN int jt_vec_get(Tcl_Interp *interp, Tcl_Obj *o, Tcl_Obj *io, Tcl_WideInt i, Tcl_WideInt *w, double *d);
 JT_FN Tcl_WideInt jt_vec_len(Tcl_Interp *interp, Tcl_Obj *o);
+JT_FN Tcl_Obj *jt_vec_bytes(Tcl_Interp *interp, Tcl_Obj *o, int n, Tcl_Obj *ao, Tcl_WideInt aw,
+                            Tcl_Obj *bo, Tcl_WideInt bw);
+JT_FN int jt_vec_find(Tcl_Interp *interp, Tcl_Obj *o, int search, Tcl_Obj *xo, Tcl_WideInt xw, int n,
+                      Tcl_Obj *ao, Tcl_WideInt aw, Tcl_Obj *bo, Tcl_WideInt bw, Tcl_WideInt *res);
 JT_FN int jt_vec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const char *name, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo);
 JT_FN Tcl_Obj *jt_tv_pvec(Tcl_Interp *interp, void **vp, Tcl_Obj *name, const char *local, int op, Tcl_Obj *io, Tcl_WideInt i, int t, Tcl_WideInt w, double d, Tcl_Obj *xo);
 JT_FN void *jt_ffi_vecdata(Tcl_Obj *o, int code, Tcl_WideInt cap);

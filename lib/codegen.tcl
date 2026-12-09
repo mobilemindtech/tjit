@@ -2180,7 +2180,9 @@ proc ::tjit::codegen::NumBinary {pc op ka a kb b rk} {
     } elseif {$op in {lt gt le ge eq neq}} {
         lassign [NumOf $ka $a "" ""] p1 ta ia da
         lassign [NumOf $kb $b "" ""] p2 tb ib db
-        append c "  \{ $p1${p2}int _c = jt_cmp_nn($ta, $ia, $da, $tb, $ib, $db);$drops [slot $ka int] = [CmpResult $op _c]; \}\n"
+        # both integers (an element of an integer vector against an int):
+        # inline, no call
+        append c "  \{ $p1${p2}int _c = (!($ta) && !($tb)) ? (($ia > $ib) - ($ia < $ib)) : jt_cmp_nn($ta, $ia, $da, $tb, $ib, $db);$drops [slot $ka int] = [CmpResult $op _c]; \}\n"
     } else {
         lassign [NumOf $ka $a "left " $opn] p1 ta ia da
         lassign [NumOf $kb $b "right " $opn] p2 tb ib db
@@ -2814,6 +2816,9 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
     set imm [expr {$kind eq "incrImm" ? [clit int [lindex $a end]] : ""}]
     # a scalar of a link: through the variable held (jt_tv_pget)
     set ptr [expr {!$stk && !$key && [dict get $localT $v] eq "link"}]
+    # an element of a link's array: the array held, the element looked up
+    # in it (jt_tv_eget)
+    set eptr [expr {!$stk && $key && [dict get $localT $v] eq "link"}]
     set c "  \{ "
     variable unlinked
     if {!$stk && [dict exists $unlinked $pc]} {
@@ -2840,12 +2845,14 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
     }
     switch -- $kind {
         get {
-            set call [expr {$ptr ? "jt_tv_pget(interp, &vp$v, $N, $L)" : "jt_tv_get(interp, $N, $ko, $L)"}]
+            set call [expr {$ptr ? "jt_tv_pget(interp, &vp$v, $N, $L)"
+                          : $eptr ? "jt_tv_eget(interp, &vp$v, $N, $ko, $L)" : "jt_tv_get(interp, $N, $ko, $L)"}]
             append c "${pre}Tcl_Obj *_r = $call;$post if (!_r) goto $E_out;[Drops $dl] [slot $r obj] = _r;"
         }
         set {
             lassign [Obj $pv $vv] p1 o p2
-            set call [expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, 0, $L)" : "jt_tv_set(interp, $N, $ko, $o, 0, $L)"}]
+            set call [expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, 0, $L)"
+                          : $eptr ? "jt_tv_eset(interp, &vp$v, $N, $ko, $o, 0, $L)" : "jt_tv_set(interp, $N, $ko, $o, 0, $L)"}]
             append c "$pre${p1}if (!$call) {$post$p2 goto $E_out; }$post$p2[Drops $dl][Move $pv $r $vv]"
         }
         incrImm - incr {
@@ -2858,10 +2865,12 @@ proc ::tjit::codegen::LinkC {op a pc stack P calls} {
             set call [switch -- $kind {
                 append {
                     expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, TCL_APPEND_VALUE, $L)"
+                          : $eptr ? "jt_tv_eset(interp, &vp$v, $N, $ko, $o, TCL_APPEND_VALUE, $L)"
                                : "jt_tv_set(interp, $N, $ko, $o, TCL_APPEND_VALUE, $L)"}
                 }
                 lappend {
                     expr {$ptr ? "jt_tv_pset(interp, &vp$v, $N, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"
+                          : $eptr ? "jt_tv_eset(interp, &vp$v, $N, $ko, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"
                                : "jt_tv_set(interp, $N, $ko, $o, TCL_APPEND_VALUE | TCL_LIST_ELEMENT, $L)"}
                 }
                 lappendList {
@@ -3099,6 +3108,15 @@ proc ::tjit::codegen::Escape {res base cmdkv argv ns {extra {}} {mirror {}} {P {
     set links [dict getdef $mirror links {}]
     set mirrored [expr {[llength $locals] || [llength $links] || [dict getdef $mirror all 0]}]
     set dyn [dict getdef $mirror all 0]
+    if {$kind eq "escape" && [lindex $res 3] ne "" && !$mirrored && $cmdkv ne ""} {
+        # a command that uses only its arguments' values (analysis
+        # Frameless): by its full name, directly, with no frame; the word
+        # that named it is dropped with the others
+        set kind builtin
+        set name [lindex $res 3]
+        lappend extra {*}$cmdkv
+        set cmdkv ""
+    }
     if {$mirrored && $dyn} {
         # names computed at run time: also the variables earlier such calls
         # created (not locals of the proc), kept in _jtdyn between calls.
@@ -3971,6 +3989,45 @@ proc ::tjit::codegen::VecC {res argv base P} {
     set E_out [label E_out]
     set drops [Drops [concat {*}$args]]
     switch -- $sub {
+        find - search {
+            lassign [lindex $args 0] kv xv
+            lassign [Obj $kv $xv] pre o post
+            lassign [lindex $args 1] kx xx
+            if {$sub eq "find" && [K $xx] eq "int"} { set needle [list NULL [E $kx $xx]] } else {
+                lassign [Obj $kx $xx] p1 no p2
+                append pre $p1; append post $p2
+                set needle [list $no 0]
+            }
+            set ix {}
+            foreach kx [lrange $args 2 end] {
+                lassign $kx k x
+                if {[K $x] eq "int"} { lappend ix NULL [E $k $x] } else {
+                    lassign [Obj $k $x] p1 io p2
+                    append pre $p1; append post $p2
+                    lappend ix $io 0
+                }
+            }
+            set n [expr {[llength $args] - 2}]
+            while {[llength $ix] < 4} { lappend ix NULL 0 }
+            set s [expr {$sub eq "search"}]
+            return "  \{ ${pre}Tcl_WideInt _r = -1; int _rc = jt_vec_find(interp, $o, $s, [::join $needle {, }], $n, [::join $ix {, }], &_r);$post if (_rc != TCL_OK) goto $E_out;$drops [slot $base int] = _r; \}\n"
+        }
+        bytes {
+            lassign [lindex $args 0] kv xv
+            lassign [Obj $kv $xv] pre o post
+            set ix {}
+            foreach kx [lrange $args 1 end] {
+                lassign $kx k x
+                if {[K $x] eq "int"} { lappend ix NULL [E $k $x] } else {
+                    lassign [Obj $k $x] p1 io p2
+                    append pre $p1; append post $p2
+                    lappend ix $io 0
+                }
+            }
+            set n [expr {[llength $args] - 1}]
+            while {[llength $ix] < 4} { lappend ix NULL 0 }
+            return "  \{ ${pre}Tcl_Obj *_r = jt_vec_bytes(interp, $o, $n, [::join $ix {, }]);$post if (!_r) goto $E_out; Tcl_IncrRefCount(_r);$drops [slot $base obj] = _r; \}\n"
+        }
         get - len {
             lassign [lindex $args 0] kv xv
             lassign [Obj $kv $xv] p1 o p2

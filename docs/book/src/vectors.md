@@ -55,7 +55,12 @@ vec get VEC INDEX                an element
 vec len VEC                      the number of elements
 vec type VEC                     the element type
 vec list VEC                     a plain Tcl list of the elements
-vec bytes VEC                    the elements' memory as a byte array
+vec bytes VEC ?FIRST? ?LAST?     the elements' memory as a byte array
+                                 (elements FIRST..LAST, as lrange)
+vec find VEC VALUE ?FIRST? ?LAST?   the index of the first element equal
+                                 to VALUE, or -1 (FIRST..LAST as lrange)
+vec search VEC BYTES ?FIRST? ?LAST? the index where BYTES first occurs,
+                                 whole within FIRST..LAST, or -1 (int8/uint8)
 vec set VARNAME INDEX VALUE      change an element; returns the vector
 vec push VARNAME VALUE ?...?     append (amortized growth); returns the vector
 vec fill VARNAME VALUE ?FIRST? ?LAST?   set a range (default: all)
@@ -64,6 +69,18 @@ vec resize VARNAME N             cut, or grow with zeros
 
 Indexes are Tcl's: `5`, `end`, `end-1`, `i+1`. An index out of range is an
 error (`TJIT VEC RANGE`), unlike `lindex`, which returns an empty string.
+`find`, `search` and `bytes` take a range as `lrange` does instead: it is
+clamped to the vector, and an empty one finds nothing.
+
+`find` and `search` scan in C (`memchr` on byte vectors), so a parser
+finds delimiters without a loop of `vec get`:
+
+```tcl
+set head [vec search $buf "\r\n\r\n" 0 [expr {$used - 1}]]  ;# end of an HTTP head
+set sp   [vec find $buf 32]                                   ;# the first space
+```
+
+In a `tjit::proc` both are direct calls, as `get`, `len` and `bytes` are.
 
 `set`, `push`, `fill` and `resize` take a variable name and change the
 vector in place when the variable holds the only reference; when it is

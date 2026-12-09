@@ -25,6 +25,7 @@ recv CHAN VARNAME OFFSET LENGTH ?-peek? ?-dontwait? ?-grow?
 send CHAN DATA OFFSET LENGTH ?-dontwait?
 sendall CHAN DATA ?OFFSET? ?LENGTH?
 sendfile CHAN FILE OFFSET LENGTH
+sendtimeout CHAN ?MS?
 ```
 
 - **`recv`** receives up to `LENGTH` bytes into the byte vector (`uint8`)
@@ -46,6 +47,13 @@ sendfile CHAN FILE OFFSET LENGTH
   channel open for reading or a file name. The file's position does not
   change. It returns the bytes sent: fewer than `LENGTH` when the file ends
   first.
+- **`sendtimeout`** sets how long `sendall` and `sendfile` wait for the
+  socket to take more data, in milliseconds (`0`, the default: no limit),
+  and returns it. Past it they fail with `POSIX ETIMEDOUT`: a client that
+  stops reading does not hold the thread for ever. The value is the
+  socket's own (`SO_SNDTIMEO`). An event-driven server should not wait at
+  all: send with `-dontwait` and keep the rest for the writable event
+  (`examples/httpd.tcl` does).
 
 `CHAN` is a Tcl channel (a socket from `socket`, or any channel with a file
 descriptor) or a file descriptor as an integer. Use these commands instead

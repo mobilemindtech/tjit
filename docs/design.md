@@ -2494,3 +2494,71 @@ Sem aliases: a biblioteca não tinha usuários com os nomes antigos. O
 `memtime` ficou no `::tjit` (nome específico, ferramenta do compilador; o
 `-perfmap` é estado, do `configure`). Nas seções anteriores os nomes foram
 atualizados no texto.
+
+## 58. Um servidor HTTP de exemplo, e o que ele expôs
+
+`examples/httpd.tcl` (threads orientadas a eventos, buffer e offsets do
+parse em vecs por conexão) foi medido com bombardier e expôs:
+
+- **Valores em cache compartilhados entre threads.** `jt_empty()` e
+  `jt_box_char()` devolviam objetos guardados em estáticos do runtime. Com
+  o runtime numa só `libjtmir` (§56), eram os mesmos para todas as
+  threads, e as contagens de referência corriam sem trava: memória
+  corrompida sob carga com 2+ threads. Agora são `_Thread_local` (como
+  `jt_cb_opts`). Estado global do runtime precisa ser imutável, travado
+  (tabelas da FFI) ou por thread. Teste `threads-1.1`.
+- **`clock milliseconds`/`microseconds` trocados** no `clockRead` (o
+  operando do Tcl é 0 clicks, 1 micro, 2 milli, 3 seconds).
+- **`vec bytes` compilado** (`jt_vec_bytes`, índices inteiros sem
+  objeto), com intervalo como o `lrange`: extrair um campo do buffer.
+- **Comparação num/int em linha**: `[vec get $b $i] == 10` chamava
+  `jt_cmp_nn`; com os dois inteiros a comparação é feita ali.
+- **`tjit::net::sendtimeout`**: `sendall` esperava sem limite por um
+  cliente que não lê. O prazo é o `SO_SNDTIMEO` do socket, lido só no
+  caminho lento (`jt_net_waitw`), sem mudar a chamada compilada.
+
+Custos medidos (1 thread de trabalho): o laço de eventos do Tcl com
+`recv`+`sendall` mínimos atende ~41k req/s (~24 µs por requisição); o
+exemplo, ~20k. O resto é o parse byte a byte (`vec get`, ~15 ns por
+byte com parâmetros tipados) e a montagem da requisição para a aplicação
+(dict de cabeçalhos, strings). O servidor de socket do Tcl aceita uma
+conexão por passada do laço: uma rajada de milhares de conexões novas sob
+carga total leva segundos para entrar.
+
+Depois, para reduzir o custo por requisição:
+
+- **`vec find` / `vec search`** (`jt_vec_find`): `memchr` no primeiro
+  byte e `memcmp` no resto; o parse acha o fim do cabeçalho, os espaços da
+  linha de requisição, os fins de linha e os `:` sem laço de `vec get`.
+  `search` só em vetores de bytes; `find` com um não inteiro num vetor
+  inteiro dá -1 (nenhum elemento é igual).
+- **Chamadas sem frame** (analyze `Frameless`): `escape` empurrava um
+  frame do namespace da proc (`jt_call_ns`: `Tcl_FindNamespace`, push,
+  `[here]`) para qualquer comando. Os que só usam os valores dos
+  argumentos (lista em `Frameless`) vão pelo nome completo resolvido na
+  compilação, direto (`jt_escape`); redefinir ou renomear `::list` vale
+  (a chamada é pelo nome). Diferença: um comando de mesmo nome criado
+  depois no namespace da proc (`::httpd::list`) só é visto quando ela é
+  compilada de novo (o cache de compilação registra a ausência dele nas
+  dependências); antes, a resolução era a cada chamada.
+- **Variáveis de namespace resolvidas uma vez por thread** (`jt_tv_ref`):
+  um nome absoluto (`variable`, `global`) nomeia a mesma variável de
+  qualquer frame; o `Var *` fica numa tabela por thread, chaveada pelo
+  objeto do nome (com uma referência nele, o endereço não é reusado), com
+  uma referência na variável (o `refCount` que o upvar também usa, a
+  entrada não some no unset). É procurado de novo se o intérprete for
+  outro, se a variável virou link (`upvar` depois) ou se o namespace foi
+  apagado (`VAR_DEAD_HASH`). Testes `link-9.1`, `link-9.2`.
+- **Elemento de array por ponteiro** (`jt_tv_eget`/`jt_tv_eset`): o array
+  da ligação fica em `vp`, como um escalar; o elemento é achado na
+  tabela do array (layout de `VarInHash`/`TclVarHashTable` do Tcl 9) e lido
+  ou escrito com `TclPtrGetVar`/`TclPtrSetVar`, que rodam os traces.
+  Elemento novo, variável que não é array, link: pelo nome, como antes.
+
+Resultado com 1 thread (núcleo fixo, 128 conexões): ~20k → ~22,8k req/s,
+~25 → ~21,7 µs de CPU de usuário por requisição. O servidor mínimo gasta
+~3,5 µs; o restante do exemplo se divide entre o esqueleto de
+`readable` (~6 µs: buffers, prazos, `vec new` dos offsets), o parse
+(~4), `respond` (~3) e a aplicação com cabeçalhos (~3,5). O kernel
+(`send` no loopback, que já faz a recepção do cliente) e o notificador do
+Tcl (`fstat` + `epoll_ctl` a cada evento, ~7% das amostras) ficam iguais.

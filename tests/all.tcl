@@ -7,7 +7,7 @@
 # is checked here, along with JT_LINT reports.
 
 set here [file dirname [file normalize [info script]]]
-set suites [expr {[llength $argv] ? $argv : {signature compile strings calls vars numbers cache ffi vec net}}]
+set suites [expr {[llength $argv] ? $argv : {signature compile strings calls vars numbers cache ffi vec net threads}}]
 set tclsh [info nameofexecutable]
 set bad {}
 foreach s $suites {

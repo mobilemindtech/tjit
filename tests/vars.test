@@ -825,4 +825,66 @@ test incr-9.1 {incr of a string-kind local in place only when unshared: copies, 
     } {5 -3 x}
 } -result {}
 
+test link-9.1 {namespace variables and their array elements, resolved once per thread: unset, traces, a deleted namespace, an upvar link since} -body {
+    set script {
+        namespace eval ::lk { variable x 1; variable a; array set a {k 1} }
+        proc defs {} {
+            tjit::proc ::lk::get {} { variable x; return $x } -module lk
+            tjit::proc ::lk::put {v} { variable x; set x $v } -module lk
+            tjit::proc ::lk::eg {k} { variable a; return $a($k) } -module lk
+            tjit::proc ::lk::es {k v} { variable a; set a($k) $v; return [array size a] } -module lk
+            tjit::proc ::lk::gl {} { global LKG; incr LKG } -module lk
+            tjit::compile lk
+        }
+        defs
+        set r {}
+        lappend r [::lk::get] [::lk::put 5] $::lk::x
+        unset ::lk::x; lappend r [catch ::lk::get m] $m [::lk::put 7] $::lk::x
+        set ::lk::x 9; lappend r [::lk::get]
+        lappend r [::lk::eg k] [::lk::es k 2] $::lk::a(k) [::lk::es n 3] $::lk::a(n)
+        unset ::lk::a(k); lappend r [catch {::lk::eg k} m] $m [::lk::es k 4]
+        set ::lktr {}
+        trace add variable ::lk::a write {apply {{n e op} {lappend ::lktr $e}}}
+        ::lk::es k 5; ::lk::es z 1; lappend r $::lktr
+        set ::LKG 1; lappend r [::lk::gl] [::lk::gl]
+        namespace delete ::lk
+        namespace eval ::lk { variable x new; variable a; array set a {k again} }
+        defs
+        lappend r [::lk::get] [::lk::eg k] [::lk::es q 1] [array get ::lk::a q]
+        namespace eval ::lk { unset x }
+        set ::lkother O
+        namespace eval ::lk { upvar #0 ::lkother x }
+        lappend r [::lk::get] [::lk::put P] $::lkother
+        namespace delete ::lk
+        set r
+    }
+    set jit [eval $script]
+    set i [interp create]
+    $i eval { namespace eval tjit {}; proc tjit::proc args { uplevel 1 [list proc {*}[lrange $args 0 2]] }; proc tjit::compile args {} }
+    set tcl [$i eval $script]
+    interp delete $i
+    expr {$jit eq $tcl ? "same" : "jit: $jit\ntcl: $tcl"}
+} -result same
+
+test link-9.2 {the same compiled namespace variable in interpreters of one thread} -body {
+    set r {}
+    foreach i {1 2} {
+        interp create lk$i
+        lk$i eval [list set auto_path $::auto_path]
+        lk$i eval {
+            package require tjit
+            namespace eval ::e { variable x 0 }
+            tjit::proc ::e::bump {} { variable x; incr x }
+            tjit::compile
+        }
+    }
+    lappend r [lk1 eval ::e::bump] [lk2 eval ::e::bump] [lk1 eval ::e::bump] [lk2 eval {set ::e::x}]
+    interp delete lk1
+    interp create lk3; lk3 eval [list set auto_path $::auto_path]
+    lk3 eval {package require tjit; namespace eval ::e { variable x 100 }; tjit::proc ::e::bump {} { variable x; incr x }; tjit::compile}
+    lappend r [lk3 eval ::e::bump] [lk2 eval ::e::bump]
+    interp delete lk2; interp delete lk3
+    set r
+} -result {1 1 2 1 101 2}
+
 cleanupTests

@@ -135,6 +135,15 @@ test net-2.1 {compiled: recv on the local in place (no call out), strict and -gr
     set r
 } -cleanup { namespace delete ::nc; unset -nocomplain ::GB } -result {{3 {46 46 97 98 99 46}} {11 {104 101 108 108 111 32 119 111 114 108 100}} 2 {120 121 0} {{113 0 0} {0 0 0}} 1 {offset 1 + length 4 out of range for b (2 bytes)} {}}
 
+test net-1.5 {sendtimeout: sendall fails with ETIMEDOUT when the peer does not read} -constraints net -body {
+    lassign [sockPair] cl sv
+    set r [list [sendtimeout $sv] [sendtimeout $sv 200] [sendtimeout $sv]]
+    set t0 [clock milliseconds]
+    lappend r [catch {sendall $sv [string repeat x 64000000]} e] [lindex $::errorCode 1]
+    set ms [expr {[clock milliseconds] - $t0}]
+    lappend r [expr {$ms >= 200 && $ms < 5000}] [catch {sendtimeout $sv -1}] [sendtimeout $sv 0]
+} -cleanup { close $cl; close $sv } -result {0 200 200 1 ETIMEDOUT 1 1 0}
+
 test net-2.2 {compiled: send, sendall, sendfile are direct calls; integer offsets; errors} -constraints {net mirBackend} -body {
     set f [makeFile "" net-sendfile2.bin]
     set h [open $f wb]; puts -nonewline $h 0123456789; close $h
