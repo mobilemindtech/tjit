@@ -185,16 +185,12 @@ translate. See [Calling Tcl](calls.md).
 ## Global configuration
 
 ```tcl
-tjit::configure                    ;# -enable 1 -onfail error -opt -O2 -backend mir
+tjit::configure                    ;# -enable 1 -onfail error -opt -O2 -perfmap 0 -cache ...
 tjit::configure -onfail interp     ;# a module that fails to compile runs interpreted (with a warning)
 tjit::configure -enable 0          ;# tjit::proc defines plain procs from now on
 tjit::configure -opt -O1           ;# backend optimization level
-tjit::configure -backend jitc      ;# use the jitc package instead of libjtmir
 tjit::configure -cache ""          ;# no compile cache on disk
 ```
-
-The environment variable `JT_BACKEND=mir|jitc` picks the backend at load
-time.
 
 ## The compile cache
 

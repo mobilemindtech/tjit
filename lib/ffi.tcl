@@ -25,13 +25,20 @@
 #   retlen  (bytes[LEN]:out) the buffer comes back cut to the function's
 #           result (an integer: bytes written, as recv/read return; a
 #           negative result gives an empty buffer)
+#   into    (bytes[LEN], T[LEN] of numbers) the caller passes the name of a
+#           variable holding a typed vector; the function writes into its
+#           memory, in place when the variable holds the only reference
+# A parameter name:offset.P is not passed to C: an integer (bytes for
+# bytes, elements for T[]) added to the address of parameter P, a bytes or
+# T[] input or an into parameter, checked with P's length against the
+# value's size.
 # The last parameter may be "...": a variadic function; the extra arguments
 # are pairs TYPE VALUE.
 #
 # Types: int uint long ulong int8 uint8 int16 uint16 int32 uint32 int64
 # uint64 size_t intptr (integers, range-checked), float double, string
 # (const char *), bytes (a byte array, in), bytes[LEN] (a byte buffer,
-# out/inout), T[] T[LEN] (arrays of numbers, strings or pointers, as lists),
+# out/inout/into; an input of at least LEN bytes), T[] T[LEN] (arrays of numbers, strings or pointers, as lists),
 # pointer, pointer.TAG ("0xADDR^TAG"), struct.NAME and union.NAME (a pointer
 # to a struct, as a dict; by value with byval, and as a result),
 # struct.NAME[] (an array of structs, as a list of dicts), callback.NAME,
@@ -70,7 +77,10 @@ proc ::tjit::ffi::Scalars {} {
 # type -> dict {kind ctype code tag len elem sname cbname}
 proc ::tjit::ffi::Type {t what} {
     variable codes; variable structs; variable callbacks
-    set d [dict create kind "" ctype "" code 0 tag "" len "" elem {} sname "" cbname ""]
+    set d [dict create kind "" ctype "" code 0 tag "" len "" elem {} sname "" cbname "" target ""]
+    if {[regexp {^offset\.(\w+)$} $t -> on]} {
+        return [dict merge $d [dict create kind offset target $on]]
+    }
     if {[regexp {^(.+)\[(\w*)\]$} $t -> et len]} {
         if {$et eq "bytes"} {
             if {$len eq ""} { Fail TYPE "bytes\[\] for $what: a buffer needs a length, bytes\[LEN\]" }
@@ -125,7 +135,7 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         dict set d dispose 0; dict set d nullok 0; dict set d byval 0; dict set d retlen 0
         foreach a $anns {
             switch -- $a {
-                out - inout { set dir $a }
+                out - inout - into { set dir $a }
                 byval { dict set d byval 1 }
                 dispose { dict set d dispose 1 }
                 nullok { dict set d nullok 1 }
@@ -135,21 +145,50 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
         }
         set k [dict get $d kind]
         if {$k eq "void"} { Fail TYPE "parameter $pn of $what cannot be void" }
+        if {$k eq "offset" && ($callback || $dir ne "in" || [llength $anns])} { Fail PARAM "offset $pn of $what is a plain input, name:offset.PARAM" }
         if {$dir ne "in" && $k ni {int double pointer array buf struct}} {
             Fail TYPE "$dir parameter $pn of $what must be a number, pointer, array, buffer or struct"
         }
         if {$dir ne "in" && $callback} { Fail TYPE "callback parameters cannot be $dir ($pn of $what)" }
-        if {$k eq "buf" && $dir eq "in"} { Fail TYPE "buffer $pn of $what is an output: bytes\[LEN\]:out or :inout (bytes is the input)" }
+        if {$k eq "buf" && $dir eq "in"} {
+            if {$callback} { Fail TYPE "buffer $pn of $what is an output: bytes\[LEN\]:out or :inout (bytes is the input)" }
+            # an input of at least LEN bytes
+            dict set d kind bytes; dict set d ctype {const unsigned char *}
+            set k bytes
+        }
+        if {$dir eq "into" && ($k ni {buf array} || ($k eq "array" && [dict get $d elem kind] ni {int double}))} {
+            Fail TYPE "into parameter $pn of $what must be bytes\[LEN\] or an array of numbers, T\[LEN\]"
+        }
         if {$k eq "array" && $dir ne "in" && [dict get $d len] eq ""} { Fail TYPE "$dir array $pn of $what needs a length, T\[LEN\]" }
         if {([dict get $d dispose] || [dict get $d nullok]) && $k ne "pointer"} { Fail PARAM "dispose and nullok are for pointers ($pn of $what)" }
         if {$k eq "callback" && $callback} { Fail TYPE "callbacks cannot take callbacks ($pn of $what)" }
         if {$k eq "struct" && $callback} { Fail TYPE "callbacks cannot take structs ($pn of $what)" }
         if {[dict get $d byval] && ($k ne "struct" || $dir ne "in")} { Fail PARAM "byval is for struct inputs ($pn of $what)" }
-        if {[dict get $d retlen] && ($k ne "buf" || $callback)} { Fail PARAM "retlen is for output buffers, bytes\[LEN\]:out ($pn of $what)" }
+        if {[dict get $d retlen] && ($k ne "buf" || $dir eq "into" || $callback)} { Fail PARAM "retlen is for output buffers, bytes\[LEN\]:out ($pn of $what)" }
         dict set d name $pn
         dict set d dir $dir
         dict set d out [expr {$dir ne "in"}]
+        dict set d offidx -1
         lappend ps $d
+    }
+    # offsets: of a bytes or numeric T[] input, or of an into parameter
+    set names [lmap p $ps {dict get $p name}]
+    set j 0
+    foreach p $ps {
+        if {[dict get $p kind] eq "offset"} {
+            set tn [dict get $p target]
+            set t [lsearch -exact $names $tn]
+            if {$t < 0} { Fail PARAM "offset [dict get $p name] of $what: no parameter $tn" }
+            set tp [lindex $ps $t]
+            set tk [dict get $tp kind]
+            if {!(([dict get $tp dir] eq "in" && ($tk eq "bytes" || ($tk eq "array" && [dict get $tp elem kind] in {int double})))
+                  || [dict get $tp dir] eq "into")} {
+                Fail PARAM "offset [dict get $p name] of $what: $tn must be a bytes or numeric T\[\] input, or an into parameter"
+            }
+            if {[dict get $tp offidx] >= 0} { Fail PARAM "$tn of $what has two offsets" }
+            lset ps $t [dict replace $tp offidx $j]
+        }
+        incr j
     }
     # lengths: a number, or an integer parameter (an input, for outputs)
     set names [lmap p $ps {dict get $p name}]
@@ -176,7 +215,7 @@ proc ::tjit::ffi::Params {params what {callback 0}} {
 # channel, for C functions such as sendfile, splice or recv
 proc ::tjit::chanfd {chan args} {
     if {[info commands ::jtmir::chanfd] eq ""} {
-        return -code error -errorcode {TJIT FFI BACKEND} "tjit::chanfd needs libjtmir (the mir backend)"
+        return -code error -errorcode {TJIT FFI BACKEND} "tjit::chanfd needs libjtmir (native/)"
     }
     tailcall ::jtmir::chanfd $chan {*}$args
 }
@@ -184,7 +223,7 @@ proc ::tjit::chanfd {chan args} {
 proc ::tjit::clib {name paths} {
     variable ::tjit::ffi::libs
     if {[info commands ::jtmir::dlopen] eq ""} {
-        return -code error -errorcode {TJIT FFI BACKEND} "tjit::clib needs libjtmir (the mir backend)"
+        return -code error -errorcode {TJIT FFI BACKEND} "tjit::clib needs libjtmir (native/)"
     }
     set errs {}
     foreach p $paths {
@@ -238,18 +277,25 @@ proc ::tjit::cfunc {lib names params {ret void}} {
 proc ::tjit::ffi::Wrapper {id extra} {
     variable funcs
     set f [dict get $funcs $id]
-    set wparams {}; set call [list ::tjit::ffi::f$id]; set pre ""; set postset ""
+    set wparams {}; set call [list ::tjit::ffi::f$id]; set pre ""; set postset ""; set restore ""
     foreach p [dict get $f params] {
         set pn [dict get $p name]
         if {[dict get $p out]} {
             lappend wparams $pn
             append pre "upvar 1 \$$pn __out_$pn\n"
             if {[dict get $p dir] eq "inout"} { append pre "set __tmp_$pn \$__out_$pn\n" }
+            if {[dict get $p dir] eq "into"} {
+                # the vector only in __tmp_$pn during the call, so that it is
+                # changed in place; given back on an error
+                append pre "if \{!\[info exists __out_$pn\]\} \{ return -code error -errorcode \{TCL READ VARNAME\} \"can't read \\\"\$$pn\\\": no such variable\" \}\n"
+                append pre "set __tmp_$pn \$__out_$pn\nset __out_$pn {}\n"
+                append restore "set __out_$pn \$__tmp_$pn\n"
+            }
             lappend call __tmp_$pn
             append postset "set __out_$pn \$__tmp_$pn\n"
         } else {
             # bytes: untyped, so a typed vector arrives as it is (§53)
-            set tt [dict getdef {int int double double string string} [dict get $p kind] ""]
+            set tt [dict getdef {int int offset int double double string string} [dict get $p kind] ""]
             lappend wparams [expr {$tt eq "" ? $pn : "$pn:$tt"}]
             lappend call "\$$pn"
         }
@@ -268,10 +314,14 @@ proc ::tjit::ffi::Wrapper {id extra} {
     set body "$pre"
     if {$postset eq ""} {
         append body [join $call " "]
+    } elseif {$restore ne ""} {
+        append body "if \{\[catch \{set __r \[[join $call " "]\]\} __e __o\]\} \{\n$restore" "return -options \$__o \$__e\n\}\n$postset" "return \$__r"
     } else {
         append body "set __r \[[join $call " "]\]\n$postset" "return \$__r"
     }
-    set wret [dict getdef {int int double double} [dict get $f ret kind] ""]
+    # (a result through catch is untyped; tjit::procs call the function
+    # itself, not this command)
+    set wret [expr {$restore ne "" ? "" : [dict getdef {int int double double} [dict get $f ret kind] ""]}]
     list $wparams [expr {$wret eq "" ? "" : [list $wret]}] $body
 }
 
@@ -534,7 +584,7 @@ proc ::tjit::ffi::CallbackAddr {type cmd} {
     set def [dict get $cb default]
     set defc [expr {$rk eq "pointer" ? "NULL" : $def}]
     set ret [expr {$rk eq "void" ? "return;" : "return ($rct)$defc;"}]
-    set c "[::tjit::RuntimeText mir]\n"
+    set c "[::tjit::RuntimeText]\n"
     append c "static Tcl_Obj *jcb_cmd;\n"
     append c "$rct jcb([expr {[llength $cparams] ? [join $cparams {, }] : "void"}]) \{\n"
     append c "  Tcl_Interp *interp = (Tcl_Interp *)(ptrdiff_t)[::jtmir::interp]LL;\n"
@@ -673,6 +723,7 @@ proc ::tjit::ffi::Proto {id} {
     set f [dict get $funcs $id]
     set args [lmap p [dict get $f params] {
         set k [dict get $p kind]
+        if {$k eq "offset"} continue
         expr {$k eq "struct" ? ([dict get $p byval] ? "jts_[dict get $p sname]" : "jts_[dict get $p sname] *")
               : $k in {array buf} ? [dict get $p ctype]
               : [dict get $p out] ? "[dict get $p ctype] *" : [dict get $p ctype]}

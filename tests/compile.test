@@ -258,7 +258,7 @@ test memtime-1.1 {tjit::memtime: time and allocations, script in the caller's fr
     list [::mtp] [expr {![dict exists $r allocs] || [dict get $r allocs] > 100}] [catch {tjit::memtime {error boom}} m] $m
 } -result {{8 1} 1 1 boom}
 
-testConstraint perfmapOk [expr {[info commands ::jtmir::perfmap] ne "" && $tcl_platform(os) eq "Linux" && [dict get $::tjit::config -backend] eq "mir"}]
+testConstraint perfmapOk [expr {[info commands ::jtmir::perfmap] ne "" && $tcl_platform(os) eq "Linux"}]
 test perfmap-1.1 {tjit::configure -perfmap: compiled functions named in /tmp/perf-PID.map} -constraints perfmapOk -body {
     set f /tmp/perf-[pid].map
     set had [file exists $f]

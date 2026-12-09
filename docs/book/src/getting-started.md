@@ -51,9 +51,8 @@ lappend auto_path /path/to/tjit/lib
 package require tjit
 ```
 
-If `libjtmir.so` is missing and the optional
-[jitc](https://github.com/cyanogilvie/jitc) package is not installed either,
-the package still loads, and `tjit::proc` defines ordinary procs.
+If `libjtmir.so` is missing (not built), the package still loads, and
+`tjit::proc` defines ordinary procs.
 
 ## Your first tjit::proc
 
@@ -140,7 +139,6 @@ where compiled code calls back into the Tcl interpreter. See
 tclsh9.0 tests/all.tcl                  # every suite; exit status 1 on any failure
 tclsh9.0 tests/all.tcl calls vars       # some suites
 JT_LINT=1 tclsh9.0 tests/all.tcl        # also compiles the generated C with gcc -Wall
-JT_BACKEND=jitc tclsh9.0 tests/all.tcl  # with the jitc backend
 ```
 
 The GitHub workflow `tests` runs every suite, with `JT_LINT=1`, on Tcl

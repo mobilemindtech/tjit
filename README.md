@@ -115,9 +115,7 @@ make install           # into the Tcl's auto_path; PKGDIR=... DESTDIR=... to cha
 ```
 
 `TCLSH=tclsh9.1` builds and installs for another Tcl. Or skip the install and
-put `lib/` on your `auto_path`. The
-[jitc](https://github.com/cyanogilvie/jitc) package can be used as an
-alternative backend (`tjit::configure -backend jitc` or `JT_BACKEND=jitc`).
+put `lib/` on your `auto_path`.
 
 ## Tests and benchmarks
 
@@ -139,8 +137,7 @@ Every test runs compiled and interpreted and compares the results.
   args/body/default/vars`, linked variables used before they are linked.
 - `errorInfo` names the procedure qualified (Tcl: as it was called), and the
   first call, which compiles the module, adds one `invoked from within` line.
-- An MSVC build on Windows (MinGW-w64 works), DWARF for gdb, and unbounded
-  tailcall chains on the `jitc` backend.
+- An MSVC build on Windows (MinGW-w64 works), and DWARF for gdb.
 - Compiled regular expressions: csv and json spend their time in Tcl's regex
   engine.
 

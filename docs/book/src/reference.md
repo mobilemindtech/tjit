@@ -109,9 +109,8 @@ Otherwise, sets options.
 | `-enable` | `1` | `0`: later `tjit::proc`s are defined as plain procs |
 | `-onfail` | `error` | `interp`: a module that fails to compile runs interpreted, with a warning on stderr |
 | `-opt` | `-O2` | backend optimization level (`-O0` … `-O2`) |
-| `-backend` | `mir` | `mir` (libjtmir) or `jitc` (the jitc package), if available |
 | `-cache` | see below | directory of the compile cache; `""` keeps it in memory only |
-| `-perfmap` | `0` | `1`: write `/tmp/perf-PID.map`, so Linux `perf` names compiled code (see [Profiling](performance.md#profiling)); `mir` backend |
+| `-perfmap` | `0` | `1`: write `/tmp/perf-PID.map`, so Linux `perf` names compiled code (see [Profiling](performance.md#profiling)) |
 
 ## tjit::cache
 
@@ -188,12 +187,24 @@ A C array of numbers of one element type (`int8` to `int64`, `uint8` to
 compile inline. See [Typed vectors](vectors.md). Comes with the `mir`
 backend's library.
 
+## tjit::net
+
+```
+tjit::net::recv channel varName offset length ?-peek? ?-dontwait? ?-grow?
+tjit::net::send channel data offset length ?-dontwait?
+tjit::net::sendall channel data ?offset? ?length?
+tjit::net::sendfile channel file offset length
+```
+
+Socket I/O between a socket and a typed vector or byte array, with no copy
+and no C declarations; `recv` on a variable compiles to a direct call. See
+[Sockets](net.md). Comes with the `mir` backend's library (not yet on
+Windows).
+
 ## Environment variables
 
 | variable | meaning |
 |---|---|
-| `JT_BACKEND` | `mir` or `jitc`: default backend at package load |
 | `JT_CACHE` | default compile cache directory (`""`: none on disk); the tests use none unless it is set |
-| `JITC_PATH` | where the tests and benchmarks look for the jitc package |
 | `JT_LINT` | `1`: the tests also compile the generated C with `gcc -Wall` |
 | `JT_PERFMAP` | `1`: `tjit::configure -perfmap 1` at package load |

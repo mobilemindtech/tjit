@@ -1,5 +1,5 @@
 # tjit.tcl -- tjit: compile a typed subset of Tcl to native code
-# (backends: libjtmir on MIR, built in native/; or the jitc package)
+# (the backend: libjtmir, on MIR, built in native/)
 #
 #   tjit::proc name arglist ?rettype? body ?-types spec? ?-module m? ?-inline|-noinline? ?-strict?
 #   tjit::compile ?module ...?
@@ -12,95 +12,91 @@
 # See docs/design.md.
 
 namespace eval ::tjit {
-    variable dir [file dirname [file normalize [info script]]]
-    variable registry {}      ;# fq -> dict {sig ns module}
-    variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
-    variable config {-enable 1 -onfail error -opt -O2 -backend mir -perfmap 0}
-    # backends, in order of preference:
-    #   mir   libjtmir (native/, built on MIR's c2mir), next to this file
-    #   jitc  the jitc package (libslimcc + MIR), if installed
-    variable backends {}
-    if {![catch {load [file join $dir libjtmir[info sharedlibextension]] Jtmir}]} { lappend backends mir }
-    if {![catch {package require jitc 0.9}]} { lappend backends jitc }
-    if {[llength $backends]} { dict set config -backend [lindex $backends 0] }
-    if {[info exists ::env(JT_BACKEND)] && $::env(JT_BACKEND) in $backends} { dict set config -backend $::env(JT_BACKEND) }
-    variable available [expr {[llength $backends] > 0}]
-    variable seq 0
+  variable dir [file dirname [file normalize [info script]]]
+  variable registry {}      ;# fq -> dict {sig ns module}
+  variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
+  variable config {-enable 1 -onfail error -opt -O2 -perfmap 0}
+    # the backend: libjtmir (native/, built on MIR's c2mir), next to this
+    # file; without it tjit::procs run interpreted
+  variable available [expr {![catch {load [file join $dir libjtmir[info sharedlibextension]] Jtmir}]}]
+  variable seq 0
     # compile cache (see CompileModule): $JT_CACHE, else the user's cache
     # directory; "" turns it off
-    if {[info exists ::env(JT_CACHE)]} {
-        dict set config -cache $::env(JT_CACHE)
-    } elseif {[info exists ::env(XDG_CACHE_HOME)] && $::env(XDG_CACHE_HOME) ne ""} {
-        dict set config -cache [file join $::env(XDG_CACHE_HOME) tjit]
-    } elseif {![catch {file home} h]} {
-        dict set config -cache [file join $h .cache tjit]
-    } else {
-        dict set config -cache ""
-    }
-    variable memCache {}      ;# file name -> {key entry}, this interpreter
-    variable cacheStats {hits 0 misses 0}
+  if {[info exists ::env(JT_CACHE)]} {
+    dict set config -cache $::env(JT_CACHE)
+  } elseif {[info exists ::env(XDG_CACHE_HOME)] && $::env(XDG_CACHE_HOME) ne ""} {
+    dict set config -cache [file join $::env(XDG_CACHE_HOME) tjit]
+  } elseif {![catch {file home} h]} {
+    dict set config -cache [file join $h .cache tjit]
+  } else {
+    dict set config -cache ""
+  }
+  variable memCache {}      ;# file name -> {key entry}, this interpreter
+  variable cacheStats {hits 0 misses 0}
 }
 
 foreach f {signature frontend analyze codegen ffi} {
-    source [file join $::tjit::dir $f.tcl]
+  source [file join $::tjit::dir $f.tcl]
 }
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 # typed vectors (§53): ::tjit::data::vec, a command of libjtmir
 namespace eval ::tjit::data { namespace export vec }
+# sockets (§55): ::tjit::net::recv/send/sendall/sendfile, commands of libjtmir
+namespace eval ::tjit::net { namespace export recv send sendall sendfile }
 namespace eval ::tjit {
-    namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer chanfd jit
+  namespace export proc compile dump configure report tcl cache memtime clib cfunc cstruct cunion ccallback pointer chanfd jit
 }
 
 proc ::tjit::proc {name arglist args} {
-    ::tjit::Define [uplevel 1 {namespace current}] $name $arglist {*}$args
+  ::tjit::Define [uplevel 1 {namespace current}] $name $arglist {*}$args
 }
 proc ::tjit::compile {args} {
-    if {![llength $args]} { set args [dict keys $::tjit::modules] }
-    foreach m $args { ::tjit::CompileModule $m }
+  if {![llength $args]} { set args [dict keys $::tjit::modules] }
+  foreach m $args { ::tjit::CompileModule $m }
 }
 # tjit::tcl ?varNames? script -- run script interpreted.  Inside a tjit::proc
 # the compiler turns it into a call out to Tcl that mirrors the named
 # variables (all locals named in the script if varNames is omitted) into the
 # frame the script runs in, and reads them back afterwards (§22).
 proc ::tjit::tcl {args} {
-    if {[llength $args] ni {1 2}} {
-        return -code error {wrong # args: should be "tjit::tcl ?varNames? script"}
-    }
-    set code [catch {uplevel 1 [lindex $args end]} r opts]
-    if {$code in {2 3 4}} {
-        return -code error -errorcode {TJIT ESCAPECODE} \
+  if {[llength $args] ni {1 2}} {
+    return -code error {wrong # args: should be "tjit::tcl ?varNames? script"}
+  }
+  set code [catch {uplevel 1 [lindex $args end]} r opts]
+  if {$code in {2 3 4}} {
+    return -code error -errorcode {TJIT ESCAPECODE} \
             "[lindex {- - return break continue} $code] inside tjit::tcl is not supported"
-    }
-    dict incr opts -level
-    return -options $opts $r
+  }
+  dict incr opts -level
+  return -options $opts $r
 }
 proc ::tjit::dump {what name} {
-    set fq [::tjit::Qualify [uplevel 1 {namespace current}] $name]
-    ::tjit::Dump $what $fq
+  set fq [::tjit::Qualify [uplevel 1 {namespace current}] $name]
+  ::tjit::Dump $what $fq
 }
 proc ::tjit::report {name} {
-    set fq [::tjit::Qualify [uplevel 1 {namespace current}] $name]
-    if {![dict exists $::tjit::registry $fq]} { return -code error "\"$fq\" is not a tjit::proc" }
-    ::tjit::Report $fq
+  set fq [::tjit::Qualify [uplevel 1 {namespace current}] $name]
+  if {![dict exists $::tjit::registry $fq]} { return -code error "\"$fq\" is not a tjit::proc" }
+  ::tjit::Report $fq
 }
 proc ::tjit::configure {args} {
-    variable ::tjit::config
-    if {[llength $args] == 0} { return $config }
-    if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
-    foreach {k v} $args {
-        if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
-        if {$k eq "-perfmap"} {
+  variable ::tjit::config
+  if {[llength $args] == 0} { return $config }
+  if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
+  foreach {k v} $args {
+    if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
+    if {$k eq "-perfmap"} {
             # /tmp/perf-PID.map for Linux perf: functions generated from now on
-            if {![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
-            if {[info commands ::jtmir::perfmap] eq ""} {
-                if {$v} { return -code error "-perfmap needs libjtmir (the mir backend)" }
-            } else {
-                ::jtmir::perfmap $v
-            }
-        }
-        dict set config $k $v
+      if {![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
+      if {[info commands ::jtmir::perfmap] eq ""} {
+        if {$v} { return -code error "-perfmap needs libjtmir (native/)" }
+      } else {
+        ::jtmir::perfmap $v
+      }
     }
+    dict set config $k $v
+  }
 }
 
 # tjit::cache info   -> dict {dir hits misses memory}
@@ -109,66 +105,66 @@ proc ::tjit::configure {args} {
 # dict us allocs frees held malloc.  An alias: the script runs in the
 # caller's frame, as with time.
 if {[info commands ::jtmir::memtime] ne ""} {
-    interp alias {} ::tjit::memtime {} ::jtmir::memtime
+  interp alias {} ::tjit::memtime {} ::jtmir::memtime
 } else {
-    proc ::tjit::memtime {args} {
-        return -code error "tjit::memtime needs libjtmir (the mir backend)"
-    }
+  proc ::tjit::memtime {args} {
+    return -code error "tjit::memtime needs libjtmir (native/)"
+  }
 }
 
 proc ::tjit::cache {what} {
-    variable ::tjit::config; variable ::tjit::memCache; variable ::tjit::cacheStats
-    set d [dict get $config -cache]
-    switch -- $what {
-        info { dict create dir $d {*}$cacheStats memory [dict size $memCache] }
-        clear {
-            set memCache {}
-            if {$d ne ""} { foreach f [glob -nocomplain -directory $d *.jtc] { file delete $f } }
-            return
-        }
-        default { return -code error "bad option \"$what\": must be info or clear" }
+  variable ::tjit::config; variable ::tjit::memCache; variable ::tjit::cacheStats
+  set d [dict get $config -cache]
+  switch -- $what {
+    info { dict create dir $d {*}$cacheStats memory [dict size $memCache] }
+    clear {
+      set memCache {}
+      if {$d ne ""} { foreach f [glob -nocomplain -directory $d *.jtc] { file delete $f } }
+      return
     }
+    default { return -code error "bad option \"$what\": must be info or clear" }
+  }
 }
 
 proc ::tjit::Qualify {ns name} {
-    if {[string match ::* $name]} { return $name }
-    if {$ns eq "::"} { return "::$name" }
-    return "${ns}::$name"
+  if {[string match ::* $name]} { return $name }
+  if {$ns eq "::"} { return "::$name" }
+  return "${ns}::$name"
 }
 
 proc ::tjit::Define {callerNs name arglist args} {
-    variable registry; variable modules; variable config; variable available
-    set sig [sig::parse $name $arglist {*}$args]
-    set fq [Qualify $callerNs $name]
-    set ns [namespace qualifiers $fq]
-    if {$ns eq ""} { set ns "::" }
-    if {![namespace exists $ns]} { return -code error "can't create tjit::proc \"$name\": unknown namespace" }
+  variable registry; variable modules; variable config; variable available
+  set sig [sig::parse $name $arglist {*}$args]
+  set fq [Qualify $callerNs $name]
+  set ns [namespace qualifiers $fq]
+  if {$ns eq ""} { set ns "::" }
+  if {![namespace exists $ns]} { return -code error "can't create tjit::proc \"$name\": unknown namespace" }
 
-    if {!$available || ![dict get $config -enable]} {
+  if {!$available || ![dict get $config -enable]} {
         # degrade gracefully: plain Tcl proc with the hints stripped
-        uplevel #0 [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
-        return
-    }
-    set module [dict get $sig options module]
-    if {$module eq ""} { set module $ns }
+    uplevel #0 [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
+    return
+  }
+  set module [dict get $sig options module]
+  if {$module eq ""} { set module $ns }
 
     # redefinition moving a proc between modules
-    if {[dict exists $registry $fq]} {
-        set old [dict get $registry $fq module]
-        if {$old ne $module} {
-            dict set modules $old procs [lsearch -all -inline -not -exact [dict get $modules $old procs] $fq]
-            Invalidate $old
-        }
+  if {[dict exists $registry $fq]} {
+    set old [dict get $registry $fq module]
+    if {$old ne $module} {
+      dict set modules $old procs [lsearch -all -inline -not -exact [dict get $modules $old procs] $fq]
+      Invalidate $old
     }
-    if {[dict exists $registry $fq]} { InvalidateCallers $fq $module }
-    dict set registry $fq [dict create sig $sig ns $ns module $module]
-    if {![dict exists $modules $module]} {
-        dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {}]
-    }
-    set mprocs [dict get $modules $module procs]
-    if {$fq ni $mprocs} { dict set modules $module procs [linsert $mprocs end $fq] }
-    Invalidate $module
-    return
+  }
+  if {[dict exists $registry $fq]} { InvalidateCallers $fq $module }
+  dict set registry $fq [dict create sig $sig ns $ns module $module]
+  if {![dict exists $modules $module]} {
+    dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {}]
+  }
+  set mprocs [dict get $modules $module procs]
+  if {$fq ni $mprocs} { dict set modules $module procs [linsert $mprocs end $fq] }
+  Invalidate $module
+  return
 }
 
 # tjit::jit ?-module NAME? ?-norecurse? ?-package PKG ?VERSION??? ?TARGET ...?
@@ -182,103 +178,103 @@ proc ::tjit::Define {callerNs name arglist args} {
 # takes the procs it defined (with the targets, only those among them).
 # Returns a dict: compiled {fq ...} refused {fq reason ...}.
 proc ::tjit::jit {args} {
-    variable registry; variable config
-    set module ""; set recurse 1; set pkg ""
-    while {[llength $args] && [string match -* [lindex $args 0]]} {
-        set args [lassign $args o]
-        switch -- $o {
-            -module { set args [lassign $args module] }
-            -norecurse { set recurse 0 }
-            -package {
-                set args [lassign $args pkg]
-                if {[regexp {^[0-9]} [lindex $args 0]]} { set args [lassign $args pver] }
-            }
-            -- { break }
-            default { return -code error "bad option \"$o\": must be -module, -norecurse, -package or --" }
-        }
+  variable registry; variable config
+  set module ""; set recurse 1; set pkg ""
+  while {[llength $args] && [string match -* [lindex $args 0]]} {
+    set args [lassign $args o]
+    switch -- $o {
+      -module { set args [lassign $args module] }
+      -norecurse { set recurse 0 }
+      -package {
+        set args [lassign $args pkg]
+        if {[regexp {^[0-9]} [lindex $args 0]]} { set args [lassign $args pver] }
+      }
+      -- { break }
+      default { return -code error "bad option \"$o\": must be -module, -norecurse, -package or --" }
     }
-    set callerNs [uplevel 1 {namespace current}]
-    set procs {}
-    if {$pkg ne ""} {
-        set before [JitAllProcs ::]
-        uplevel #0 [list package require $pkg {*}[expr {[info exists pver] ? [list $pver] : {}}]]
-        set new [lmap p [JitAllProcs ::] { expr {$p in $before ? [continue] : $p} }]
-        if {![llength $args]} { set procs $new }
+  }
+  set callerNs [uplevel 1 {namespace current}]
+  set procs {}
+  if {$pkg ne ""} {
+    set before [JitAllProcs ::]
+    uplevel #0 [list package require $pkg {*}[expr {[info exists pver] ? [list $pver] : {}}]]
+    set new [lmap p [JitAllProcs ::] { expr {$p in $before ? [continue] : $p} }]
+    if {![llength $args]} { set procs $new }
+  }
+  foreach t $args {
+    set q [Qualify $callerNs $t]
+    if {[namespace exists $q]} {
+      set found [expr {$recurse ? [JitAllProcs $q] : [lmap p [info procs ${q}::*] { Qualify :: $p }]}]
+    } else {
+      set found [lmap p [uplevel 1 [list ::info procs $t]] { Qualify [namespace qualifiers $q] [namespace tail $p] }]
+      if {![llength $found] && ![string match {*[*?[]*} $t]} {
+        return -code error -errorcode {TJIT JIT NOTFOUND} "no proc or namespace \"$t\""
+      }
     }
-    foreach t $args {
-        set q [Qualify $callerNs $t]
-        if {[namespace exists $q]} {
-            set found [expr {$recurse ? [JitAllProcs $q] : [lmap p [info procs ${q}::*] { Qualify :: $p }]}]
-        } else {
-            set found [lmap p [uplevel 1 [list ::info procs $t]] { Qualify [namespace qualifiers $q] [namespace tail $p] }]
-            if {![llength $found] && ![string match {*[*?[]*} $t]} {
-                return -code error -errorcode {TJIT JIT NOTFOUND} "no proc or namespace \"$t\""
-            }
-        }
-        if {$pkg ne ""} { set found [lmap p $found { expr {$p in $new ? $p : [continue]} }] }
-        foreach p $found { if {$p ni $procs} { lappend procs $p } }
-    }
+    if {$pkg ne ""} { set found [lmap p $found { expr {$p in $new ? $p : [continue]} }] }
+    foreach p $found { if {$p ni $procs} { lappend procs $p } }
+  }
     # already tjit::procs, and tjit's own
-    set procs [lmap p $procs {
-        if {[dict exists $registry $p] || [string match ::tjit::* $p] || [string match ::jtmir::* $p]} continue
-        set p
-    }]
+  set procs [lmap p $procs {
+    if {[dict exists $registry $p] || [string match ::tjit::* $p] || [string match ::jtmir::* $p]} continue
+    set p
+  }]
     # definitions, by module
-    set defs {}; set bymod {}
-    foreach fq $procs {
-        set al {}
-        foreach a [info args $fq] {
-            if {[info default $fq $a d]} { lappend al [list $a $d] } else { lappend al $a }
-        }
-        dict set defs $fq [list $al [info body $fq]]
-        set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
-        dict lappend bymod [expr {$module ne "" ? $module : "jit:$ns"}] $fq
+  set defs {}; set bymod {}
+  foreach fq $procs {
+    set al {}
+    foreach a [info args $fq] {
+      if {[info default $fq $a d]} { lappend al [list $a $d] } else { lappend al $a }
     }
-    set compiled {}; set refused {}
-    set onfail [dict get $config -onfail]
-    dict set config -onfail error
-    try {
-        dict for {mod in} $bymod {
-            foreach fq $in { JitDefine $fq [dict get $defs $fq] $mod }
-            while {[llength $in]} {
-                if {![catch {::tjit::compile $mod} msg]} break
+    dict set defs $fq [list $al [info body $fq]]
+    set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
+    dict lappend bymod [expr {$module ne "" ? $module : "jit:$ns"}] $fq
+  }
+  set compiled {}; set refused {}
+  set onfail [dict get $config -onfail]
+  dict set config -onfail error
+  try {
+    dict for {mod in} $bymod {
+      foreach fq $in { JitDefine $fq [dict get $defs $fq] $mod }
+      while {[llength $in]} {
+        if {![catch {::tjit::compile $mod} msg]} break
                 # the proc the compiler names goes back to Tcl; the rest again
-                if {[regexp {^tjit::proc (\S+): ([^\n]*)} $msg -> bad why] && $bad in $in} {
-                    dict set refused $bad $why
-                    set in [lsearch -all -inline -not -exact $in $bad]
-                    JitRestore $bad [dict get $defs $bad]
-                    continue
-                }
-                # not attributable to one proc: the module stays Tcl
-                foreach fq $in {
-                    dict set refused $fq [lindex [split $msg \n] 0]
-                    JitRestore $fq [dict get $defs $fq]
-                }
-                set in {}
-            }
-            lappend compiled {*}$in
+        if {[regexp {^tjit::proc (\S+): ([^\n]*)} $msg -> bad why] && $bad in $in} {
+          dict set refused $bad $why
+          set in [lsearch -all -inline -not -exact $in $bad]
+          JitRestore $bad [dict get $defs $bad]
+          continue
         }
-    } finally {
-        dict set config -onfail $onfail
+                # not attributable to one proc: the module stays Tcl
+        foreach fq $in {
+          dict set refused $fq [lindex [split $msg \n] 0]
+          JitRestore $fq [dict get $defs $fq]
+        }
+        set in {}
+      }
+      lappend compiled {*}$in
     }
-    dict create compiled $compiled refused $refused
+  } finally {
+    dict set config -onfail $onfail
+  }
+  dict create compiled $compiled refused $refused
 }
 proc ::tjit::JitAllProcs {ns} {
-    set r [lmap p [info procs ${ns}::*] { Qualify :: $p }]
-    foreach c [namespace children $ns] {
-        if {$c in {::tjit ::jtmir ::jitc ::tcl ::oo}} continue
-        lappend r {*}[JitAllProcs $c]
-    }
-    return $r
+  set r [lmap p [info procs ${ns}::*] { Qualify :: $p }]
+  foreach c [namespace children $ns] {
+    if {$c in {::tjit ::jtmir ::tcl ::oo}} continue
+    lappend r {*}[JitAllProcs $c]
+  }
+  return $r
 }
 proc ::tjit::JitDefine {fq def mod} {
-    lassign $def al body
-    set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
-    Define $ns [namespace tail $fq] $al $body -module $mod
+  lassign $def al body
+  set ns [namespace qualifiers $fq]; if {$ns eq ""} { set ns :: }
+  Define $ns [namespace tail $fq] $al $body -module $mod
 }
 proc ::tjit::JitRestore {fq def} {
-    lassign $def al body
-    uplevel #0 [list ::proc $fq $al $body]
+  lassign $def al body
+  uplevel #0 [list ::proc $fq $al $body]
 }
 
 # ---------------------------------------------------------------- runtime helpers
@@ -292,15 +288,15 @@ proc ::tjit::rt::listConcat {a b} { ::list {*}$a {*}$b }
 # frame of their own in between): the tjit::proc's level is the current one
 proc ::tjit::rt::level {} { ::info level }
 proc ::tjit::rt::levelargs {n} {
-    if {$n == 0} { return -code error "info level with a computed level 0 is not supported in a tjit::proc" }
-    ::info level $n
+  if {$n == 0} { return -code error "info level with a computed level 0 is not supported in a tjit::proc" }
+  ::info level $n
 }
 # namespace which -command, through a call out (in the proc's namespace)
 proc ::tjit::rt::which {name} { uplevel 1 [list ::namespace which -command $name] }
 # lsetList {indexList value list} / lsetFlat {index... value list}
 proc ::tjit::rt::lset {args} {
-    ::set l [::lindex $args end]
-    ::lset l {*}[::lrange $args 0 end-1]
+  ::set l [::lindex $args end]
+  ::lset l {*}[::lrange $args 0 end-1]
 }
 
 # ---------------------------------------------------------------- commands
@@ -314,161 +310,147 @@ proc ::tjit::rt::lset {args} {
 variable ::tjit::internal 0
 
 proc ::tjit::Install {fq script} {
-    variable internal
+  variable internal
     # its namespace is being deleted (namespace delete: the first proc's
     # trace invalidates the module): nothing can be created in it, and the
     # proc's own trace takes it out of the registry
-    set ns [namespace qualifiers $fq]
-    if {$ns ne "" && ![namespace exists $ns]} return
-    incr internal
-    try {
-        uplevel #0 $script
-        trace add command $fq {rename delete} [list ::tjit::OnCommandChange $fq]
-    } finally {
-        incr internal -1
-    }
+  set ns [namespace qualifiers $fq]
+  if {$ns ne "" && ![namespace exists $ns]} return
+  incr internal
+  try {
+    uplevel #0 $script
+    trace add command $fq {rename delete} [list ::tjit::OnCommandChange $fq]
+  } finally {
+    incr internal -1
+  }
 }
 
 proc ::tjit::OnCommandChange {fq old new op} {
-    variable internal; variable registry; variable modules
-    if {$internal || ![dict exists $registry $fq]} return
-    set m [dict get $registry $fq module]
-    set sig [dict get $registry $fq sig]
-    set wasStub [expr {[dict get $modules $m state] eq "stubs"}]
-    dict unset registry $fq
-    dict set modules $m procs [lsearch -all -inline -not -exact [dict get $modules $m procs] $fq]
+  variable internal; variable registry; variable modules
+  if {$internal || ![dict exists $registry $fq]} return
+  set m [dict get $registry $fq module]
+  set sig [dict get $registry $fq sig]
+  set wasStub [expr {[dict get $modules $m state] eq "stubs"}]
+  dict unset registry $fq
+  dict set modules $m procs [lsearch -all -inline -not -exact [dict get $modules $m procs] $fq]
     # a renamed compiled proc keeps working under its new name, frozen; a
     # renamed stub would compile a proc that is no longer registered, so it
     # becomes the plain Tcl proc it stands for
-    if {$op eq "rename" && $new ne "" && $wasStub} {
-        incr internal
-        try {
-            uplevel #0 [list ::proc $new [dict get $sig procArgs] [dict get $sig body]]
-        } finally {
-            incr internal -1
-        }
+  if {$op eq "rename" && $new ne "" && $wasStub} {
+    incr internal
+    try {
+      uplevel #0 [list ::proc $new [dict get $sig procArgs] [dict get $sig body]]
+    } finally {
+      incr internal -1
     }
-    if {[llength [dict get $modules $m procs]]} { Invalidate $m } else { dict set modules $m state stubs }
-    InvalidateCallers $fq $m
+  }
+  if {[llength [dict get $modules $m procs]]} { Invalidate $m } else { dict set modules $m state stubs }
+  InvalidateCallers $fq $m
 }
 
 # Modules that call fq through its command (xcall) were compiled against its
 # signature (argument and return conversions): recompile them too.
 proc ::tjit::InvalidateCallers {fq {except ""}} {
-    variable modules
-    dict for {m md} $modules {
-        if {$m eq $except || [dict get $md state] ne "compiled"} continue
-        dict for {caller info} [dict get $md infos] {
-            if {[lsearch -exact [dict values [dict get $info calls]] [list xcall $fq]] >= 0} {
-                Invalidate $m
-                break
-            }
-        }
+  variable modules
+  dict for {m md} $modules {
+    if {$m eq $except || [dict get $md state] ne "compiled"} continue
+    dict for {caller info} [dict get $md infos] {
+      if {[lsearch -exact [dict values [dict get $info calls]] [list xcall $fq]] >= 0} {
+        Invalidate $m
+        break
+      }
     }
+  }
 }
 
 # Put every proc of the module back to a stub that compiles on first call
 proc ::tjit::Invalidate {module} {
-    variable modules
-    dict set modules $module state stubs
-    dict set modules $module cdef {}
-    foreach fq [dict get $modules $module procs] {
-        Install $fq [list ::proc $fq args "tailcall ::tjit::Trigger [list $fq] {*}\$args"]
-    }
+  variable modules
+  dict set modules $module state stubs
+  dict set modules $module cdef {}
+  foreach fq [dict get $modules $module procs] {
+    Install $fq [list ::proc $fq args "tailcall ::tjit::Trigger [list $fq] {*}\$args"]
+  }
 }
 
 proc ::tjit::Trigger {fq args} {
-    variable registry
-    CompileModule [dict get $registry $fq module]
-    tailcall $fq {*}$args
+  variable registry
+  CompileModule [dict get $registry $fq module]
+  tailcall $fq {*}$args
 }
 
 proc ::tjit::CompileModule {module} {
-    variable registry; variable modules; variable config; variable dir; variable seq
-    if {![dict exists $modules $module]} { return -code error "unknown jit module \"$module\"" }
-    if {[dict get $modules $module state] eq "compiled"} return
-    set procs {}
-    set i 0
-    try {
-        foreach fq [dict get $modules $module procs] {
-            set R [dict get $registry $fq]
-            set sig [dict get $R sig]
-            set bc [frontend::load [dict get $sig procArgs] [dict get $sig body] [dict get $R ns]]
-            dict set procs $fq [dict create fq $fq sig $sig bc $bc ns [dict get $R ns] module $module idx $i]
-            incr i
-        }
-        set backend [dict get $config -backend]
-        set level [string trimleft [dict get $config -opt] -O]
-        set key [CacheKey $module $procs]
-        set entry [CacheGet $key]
-        if {$entry ne ""} {
-            set infos [dict get $entry infos]
-            set csrc [dict get $entry csrc]
-        } else {
-            set infos [analyze::module $procs $registry]
-            set csrc [codegen::module $procs $infos]
-        }
-        # a unique marker keeps distinct compilations of the same module apart
-        set cdef [list options [dict get $config -opt] \
-            code "/* tjit module $module #[incr seq] */\n[RuntimeText $backend]\n$csrc"]
-        # kept for inspection (tjit::dump, failed compilations)
-        dict set modules $module csrc $csrc
-        # compile (and resolve every entry point) before replacing any command
-        if {$backend ne "mir" && [string match {*extern * jtf_*} $csrc]} {
-            return -code error -errorcode {TJIT FFI BACKEND} "module $module calls C functions (tjit::cfunc): needs the mir backend"
-        }
-        if {$backend eq "mir"} {
-            # names of the C functions, for profilers (tjit::configure -perfmap)
-            set names {}
-            dict for {fq P} $procs {
-                set i [dict get $P idx]
-                dict set names JT$i $fq
-                foreach e {JTC JTN JTB JTX} { dict set names $e$i "$fq (entry)" }
-            }
-            dict for {nm inf} $infos {
-                if {[dict exists $inf vP]} { dict set names JT[dict get $inf vP idx] $nm }
-            }
-            set h ""
-            if {$entry ne "" && [dict get $entry mir] ne ""} {
-                # binary MIR from the cache: no C compiler
-                catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level -names $names -externs [ffi::Externs]]}
-            }
-            if {$h eq ""} {
-                set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir -names $names -externs [ffi::Externs]]
-                # a new entry, or one whose MIR did not load (rewritten)
-                set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
-                CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
-            }
-            dict for {fq P} $procs {
-                Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
-            }
-            jtmir::release $h
-        } else {
-            jitc::symbols $cdef
-            if {$entry eq ""} {
-                CachePut $key [dict create deps $analyze::deps infos $infos csrc $csrc mir ""]
-            }
-            dict for {fq P} $procs {
-                Install $fq [list jitc::bind $fq $cdef JTC[dict get $P idx]]
-            }
-        }
-    } on error {msg opts} {
-        if {[dict get $config -onfail] eq "interp"} {
-            puts stderr "tjit: module $module not compiled, running interpreted:\n$msg"
-            foreach fq [dict get $modules $module procs] {
-                set sig [dict get $registry $fq sig]
-                Install $fq [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
-            }
-            dict set modules $module state interp
-            return
-        }
-        return -options $opts $msg
+  variable registry; variable modules; variable config; variable dir; variable seq
+  if {![dict exists $modules $module]} { return -code error "unknown jit module \"$module\"" }
+  if {[dict get $modules $module state] eq "compiled"} return
+  set procs {}
+  set i 0
+  try {
+    foreach fq [dict get $modules $module procs] {
+      set R [dict get $registry $fq]
+      set sig [dict get $R sig]
+      set bc [frontend::load [dict get $sig procArgs] [dict get $sig body] [dict get $R ns]]
+      dict set procs $fq [dict create fq $fq sig $sig bc $bc ns [dict get $R ns] module $module idx $i]
+      incr i
     }
-    dict set modules $module state compiled
+    set level [string trimleft [dict get $config -opt] -O]
+    set key [CacheKey $module $procs]
+    set entry [CacheGet $key]
+    if {$entry ne ""} {
+      set infos [dict get $entry infos]
+      set csrc [dict get $entry csrc]
+    } else {
+      set infos [analyze::module $procs $registry]
+      set csrc [codegen::module $procs $infos]
+    }
+        # a unique marker keeps distinct compilations of the same module apart
+    set cdef [list options [dict get $config -opt] \
+            code "/* tjit module $module #[incr seq] */\n[RuntimeText]\n$csrc"]
+        # kept for inspection (tjit::dump, failed compilations)
     dict set modules $module csrc $csrc
-    dict set modules $module infos $infos
-    dict set modules $module procs_ir $procs
-    dict set modules $module cdef $cdef
+        # compile (and resolve every entry point) before replacing any command;
+        # names of the C functions, for profilers (tjit::configure -perfmap)
+    set names {}
+    dict for {fq P} $procs {
+      set i [dict get $P idx]
+      dict set names JT$i $fq
+      foreach e {JTC JTN JTB JTX} { dict set names $e$i "$fq (entry)" }
+    }
+    dict for {nm inf} $infos {
+      if {[dict exists $inf vP]} { dict set names JT[dict get $inf vP idx] $nm }
+    }
+    set h ""
+    if {$entry ne "" && [dict get $entry mir] ne ""} {
+              # binary MIR from the cache: no C compiler
+      catch {set h [jtmir::compile [dict get $entry mir] -mir 1 -O $level -names $names -externs [ffi::Externs]]}
+    }
+    if {$h eq ""} {
+      set h [jtmir::compile [dict get $cdef code] -O $level -mirout mir -names $names -externs [ffi::Externs]]
+              # a new entry, or one whose MIR did not load (rewritten)
+      set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
+      CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
+    }
+    dict for {fq P} $procs {
+      Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
+    }
+    jtmir::release $h
+  } on error {msg opts} {
+    if {[dict get $config -onfail] eq "interp"} {
+      puts stderr "tjit: module $module not compiled, running interpreted:\n$msg"
+      foreach fq [dict get $modules $module procs] {
+        set sig [dict get $registry $fq sig]
+        Install $fq [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
+      }
+      dict set modules $module state interp
+      return
+    }
+    return -options $opts $msg
+  }
+  dict set modules $module state compiled
+  dict set modules $module csrc $csrc
+  dict set modules $module infos $infos
+  dict set modules $module procs_ir $procs
+  dict set modules $module cdef $cdef
 }
 
 # ---------------------------------------------------------------- compile cache
@@ -476,7 +458,7 @@ proc ::tjit::CompileModule {module} {
 # Analysis and C generation are written in Tcl and dominate compile time
 # (with c2mir); their result depends only on:
 #   - the module's procs as Tcl compiled them (bytecode, literals, ...) and
-#     their signatures: the cache key, with the Tcl version, the backend,
+#     their signatures: the cache key, with the Tcl version,
 #     its options and a fingerprint of the compiler itself;
 #   - what command resolution saw outside the module (which names are
 #     tjit::procs, with which signature and module, or commands): recorded
@@ -484,115 +466,110 @@ proc ::tjit::CompileModule {module} {
 # An entry {deps infos csrc mir} is kept in memory and, if -cache names a
 # directory, in a file named after a checksum of the key; the file holds
 # the key itself, compared in full on load.  mir is the binary MIR of the
-# module (mir backend), loaded without running the C compiler.
+# module, loaded without running the C compiler.
 
 # What resolving name c depends on
 proc ::tjit::DepState {c} {
-    variable registry
-    if {[dict exists $registry $c]} {
-        return [list jit [dict get $registry $c sig] [dict get $registry $c module]]
-    }
-    expr {[llength [info commands $c]] ? "cmd" : "none"}
+  variable registry
+  if {[dict exists $registry $c]} {
+    return [list jit [dict get $registry $c sig] [dict get $registry $c module]]
+  }
+  expr {[llength [info commands $c]] ? "cmd" : "none"}
 }
 
 proc ::tjit::Fingerprint {} {
-    variable fingerprint; variable dir
-    if {![info exists fingerprint]} {
-        set fingerprint {}
-        foreach f [lsort [glob -nocomplain -directory $dir *.tcl *.h *.c libjtmir*]] {
-            set h [open $f rb]; set data [read $h]; close $h
-            lappend fingerprint [file tail $f] [zlib crc32 $data]
-        }
+  variable fingerprint; variable dir
+  if {![info exists fingerprint]} {
+    set fingerprint {}
+    foreach f [lsort [glob -nocomplain -directory $dir *.tcl *.h *.c libjtmir*]] {
+      set h [open $f rb]; set data [read $h]; close $h
+      lappend fingerprint [file tail $f] [zlib crc32 $data]
     }
-    return $fingerprint
+  }
+  return $fingerprint
 }
 
 proc ::tjit::CacheKey {module procs} {
-    variable config
-    set ps {}
-    dict for {fq P} $procs {
-        lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
-    }
-    list tjit-cache 1 [Fingerprint] [info patchlevel] [dict get $config -backend] \
+  variable config
+  set ps {}
+  dict for {fq P} $procs {
+    lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
+  }
+  list tjit-cache 2 [Fingerprint] [info patchlevel] \
         [dict get $config -opt] $module $ps [ffi::Signature]
 }
 proc ::tjit::CacheName {key} {
-    set k [encoding convertto utf-8 $key]
-    format %08x%08x.jtc [zlib crc32 $k] [zlib adler32 $k]
+  set k [encoding convertto utf-8 $key]
+  format %08x%08x.jtc [zlib crc32 $k] [zlib adler32 $k]
 }
 
 # The cached entry for key, if any and still valid, else ""
 proc ::tjit::CacheGet {key} {
-    variable memCache; variable config; variable cacheStats
-    set name [CacheName $key]
-    set entry ""
-    if {[dict exists $memCache $name] && [lindex [dict get $memCache $name] 0] eq $key} {
-        set entry [lindex [dict get $memCache $name] 1]
-    } elseif {[dict get $config -cache] ne ""} {
-        catch {
-            set h [open [file join [dict get $config -cache] $name] rb]
-            set data [read $h]; close $h
-            lassign [encoding convertfrom utf-8 [zlib decompress $data]] k e
-            if {$k eq $key} {
-                set entry $e
-                dict set memCache $name [list $key $entry]
-            }
-        }
+  variable memCache; variable config; variable cacheStats
+  set name [CacheName $key]
+  set entry ""
+  if {[dict exists $memCache $name] && [lindex [dict get $memCache $name] 0] eq $key} {
+    set entry [lindex [dict get $memCache $name] 1]
+  } elseif {[dict get $config -cache] ne ""} {
+    catch {
+      set h [open [file join [dict get $config -cache] $name] rb]
+      set data [read $h]; close $h
+      lassign [encoding convertfrom utf-8 [zlib decompress $data]] k e
+      if {$k eq $key} {
+        set entry $e
+        dict set memCache $name [list $key $entry]
+      }
     }
-    if {$entry ne ""} {
-        dict for {c st} [dict get $entry deps] {
-            if {[DepState $c] ne $st} { set entry ""; break }
-        }
+  }
+  if {$entry ne ""} {
+    dict for {c st} [dict get $entry deps] {
+      if {[DepState $c] ne $st} { set entry ""; break }
     }
-    dict incr cacheStats [expr {$entry eq "" ? "misses" : "hits"}]
-    return $entry
+  }
+  dict incr cacheStats [expr {$entry eq "" ? "misses" : "hits"}]
+  return $entry
 }
 
 proc ::tjit::CachePut {key entry} {
-    variable memCache; variable config
-    set name [CacheName $key]
-    dict set memCache $name [list $key $entry]
-    set d [dict get $config -cache]
-    if {$d eq ""} return
+  variable memCache; variable config
+  set name [CacheName $key]
+  dict set memCache $name [list $key $entry]
+  set d [dict get $config -cache]
+  if {$d eq ""} return
     # written to a temporary file and renamed: readers never see half a file
-    catch {
-        file mkdir $d
-        set tmp [file join $d $name.[pid].tmp]
-        set h [open $tmp wb]
-        puts -nonewline $h [zlib compress [encoding convertto utf-8 [list $key $entry]]]
-        close $h
-        file rename -force $tmp [file join $d $name]
-    }
+  catch {
+    file mkdir $d
+    set tmp [file join $d $name.[pid].tmp]
+    set h [open $tmp wb]
+    puts -nonewline $h [zlib compress [encoding convertto utf-8 [list $key $entry]]]
+    close $h
+    file rename -force $tmp [file join $d $name]
+  }
 }
 
-# Runtime support prepended to every module's C:
-#   jitc: rt.h + rt_impl.c as text (jitc provides <tcl.h>)
-#   mir:  rt_tcl.h (minimal Tcl declarations) + rt.h; the helpers of
-#         rt_impl.c are compiled into libjtmir
-proc ::tjit::RuntimeText {backend} {
-    variable dir; variable rtText
-    if {![info exists rtText($backend)]} {
-        set files [expr {$backend eq "mir" ? {rt_tcl.h rt.h} : {rt.h rt_impl.c}}]
-        set t ""
-        if {$backend eq "mir"} {
-            set f [open [file join $dir rt_tcl.h]]; set h [read $f]; close $f
-            # the header holds public types and prototypes only, which Tcl
-            # keeps binary compatible within a major version (9.0.x, 9.1...)
-            if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v]
-                    || [lindex [split $v .] 0] ne [lindex [split [info patchlevel] .] 0]} {
-                # header generated for another major Tcl: use the real one (slower)
-                set files {rt.h}
-                append t "#include <tcl.h>\n#define JT_FN extern\n"
-            } else {
-                append t "#define JT_FN extern\n#define JT_MINI_HEADERS\n"
-            }
-        }
-        foreach fn $files {
-            set f [open [file join $dir $fn]]; append t [read $f] "\n"; close $f
-        }
-        set rtText($backend) $t
+# Runtime support prepended to every module's C: rt_tcl.h (minimal Tcl
+# declarations) + rt.h; the helpers of rt_impl.c are compiled into libjtmir
+proc ::tjit::RuntimeText {} {
+  variable dir; variable rtText
+  if {![info exists rtText]} {
+    set files {rt_tcl.h rt.h}
+    set f [open [file join $dir rt_tcl.h]]; set h [read $f]; close $f
+    # the header holds public types and prototypes only, which Tcl keeps
+    # binary compatible within a major version (9.0.x, 9.1...)
+    if {![regexp {JT_RT_TCL_VERSION "([^"]+)"} $h -> v]
+        || [lindex [split $v .] 0] ne [lindex [split [info patchlevel] .] 0]} {
+      # header generated for another major Tcl: use the real one (slower)
+      set files {rt.h}
+      set t "#include <tcl.h>\n#define JT_FN extern\n"
+    } else {
+      set t "#define JT_FN extern\n#define JT_MINI_HEADERS\n"
     }
-    return $rtText($backend)
+    foreach fn $files {
+      set f [open [file join $dir $fn]]; append t [read $f] "\n"; close $f
+    }
+    set rtText $t
+  }
+  return $rtText
 }
 
 # What a compiled proc does at run time: calls out to Tcl and their lines
@@ -626,8 +603,7 @@ proc ::tjit::Dump {what fq} {
         mir {
             # the MIR of the module, as the backend's C compiler produces it
             set code [dict get $modules $m cdef code]
-            if {[dict get [tjit::configure] -backend] eq "mir"} { return [jtmir::dump $code] }
-            return [jitc::dump mir [dict get $modules $m cdef]]
+            return [jtmir::dump $code]
         }
         types {
             set info [dict get $modules $m infos $fq]

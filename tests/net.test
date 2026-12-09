@@ -1,0 +1,176 @@
+# net.test -- sockets without declaring C functions: ::tjit::net::recv,
+# send, sendall, sendfile (design.md §55), from Tcl and compiled
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint net [expr {[llength [info commands ::tjit::net::recv]] && $::tcl_platform(platform) eq "unix"}]
+testConstraint mirBackend $::tjit::available
+namespace import ::tjit::data::vec ::tjit::net::*
+
+# a connected pair of sockets in binary mode, unbuffered: {client server}
+proc sockPair {} {
+    set ::netSrv ""
+    set ls [socket -server {apply {{s a p} { set ::netSrv $s }}} -myaddr 127.0.0.1 0]
+    set cl [socket 127.0.0.1 [lindex [fconfigure $ls -sockname] 2]]
+    vwait ::netSrv
+    close $ls
+    foreach ch [list $cl $::netSrv] { fconfigure $ch -translation binary -buffering none -blocking 1 }
+    list $cl $::netSrv
+}
+
+test net-1.1 {send from a vec at an offset, recv into a vec at an offset; a shared vec is copied} -constraints net -body {
+    lassign [sockPair] cl sv
+    set r {}
+    lappend r [send $cl [vec from uint8 {0 72 105 33}] 1 3]
+    set buf [vec new byte 6 46]
+    set keep $buf
+    lappend r [recv $sv buf 2 3] [vec list $buf] [vec list $keep]
+    # a byte array, sendall, a file descriptor
+    lappend r [sendall $cl abcdef 4] [recv [tjit::chanfd $sv read] buf 0 2] [vec list $buf]
+    close $cl
+    lappend r [recv $sv buf 0 4]
+    close $sv
+    set r
+} -result {3 3 {46 46 72 105 33 46} {46 46 46 46 46 46} 2 2 {101 102 72 105 33 46} 0}
+
+test net-1.2 {-grow: a new vector, an empty value, appending; -dontwait; -peek} -constraints net -body {
+    lassign [sockPair] cl sv
+    set r {}
+    unset -nocomplain buf
+    sendall $cl hello
+    lappend r [recv $sv buf 0 3 -peek -grow] [recv $sv buf 0 100 -grow] [vec list $buf]
+    sendall $cl XY
+    lappend r [recv $sv buf [vec len $buf] 100 -grow] [vec len $buf]
+    set e ""
+    sendall $cl Z
+    lappend r [recv $sv e 2 10 -grow] [vec list $e] [vec type $e]
+    # "" read by vec len first: an empty int64 vector
+    set e2 ""
+    sendall $cl W
+    lappend r [vec len $e2] [recv $sv e2 [vec len $e2] 10 -grow] [vec list $e2]
+    lappend r [recv $sv e 0 1 -dontwait]
+    close $cl; close $sv
+    set r
+} -result {3 5 {104 101 108 108 111} 2 7 1 {0 0 90} uint8 0 1 87 -1}
+
+test net-1.3 {errors} -constraints net -body {
+    lassign [sockPair] cl sv
+    set r {}
+    set buf [vec new byte 8]
+    lappend r [catch {recv $sv buf 6 4} m o] $m [dict get $o -errorcode]
+    lappend r [catch {recv $sv nosuch 0 4} m] $m
+    set iv [vec new int32 4]
+    lappend r [catch {recv $sv iv 0 4} m] $m
+    lappend r [catch {recv $sv buf 0 4 -bogus} m] $m
+    lappend r [catch {send $cl abcd 0 4 -grow} m] $m
+    lappend r [catch {send $cl abcd 2 3} m] $m
+    lappend r [catch {recv $sv buf -1 4} m] $m
+    puts -nonewline $cl xyz
+    read $sv 1
+    lappend r [catch {recv $sv buf 0 4} m o] [dict get $o -errorcode]
+    close $sv
+    after 50
+    lappend r [catch {for {set i 0} {$i < 100} {incr i} { sendall $cl [string repeat x 1000]; after 5 }} m o] \
+        [lindex [dict get $o -errorcode] 0]
+    close $cl
+    set r
+} -result {1 {offset 6 + length 4 out of range for buf (8 bytes)} {TJIT VEC RANGE} 1 {can't read "nosuch": no such variable} 1 {iv must be a byte vec (uint8), got a vec of int32} 1 {bad option "-bogus": must be -peek, -dontwait, or -grow} 1 {bad option "-grow" here} 1 {offset 2 + length 3 out of range for data (4 bytes)} 1 {bad offset -1 or length 4} 1 {TJIT NET BUFFERED} 1 POSIX}
+
+test net-1.4 {sendfile: a file by name and by channel, at an offset, past its end} -constraints net -body {
+    lassign [sockPair] cl sv
+    set f [makeFile "" net-sendfile.bin]
+    set h [open $f wb]; puts -nonewline $h 0123456789; close $h
+    set r {}
+    set buf [vec new byte 4]
+    lappend r [sendfile $cl $f 3 4] [recv $sv buf 0 4] [vec list $buf]
+    set h [open $f rb]
+    lappend r [sendfile $cl $h 8 100] [recv $sv buf 0 4] [lrange [vec list $buf] 0 1]
+    close $h
+    lappend r [catch {sendfile $cl nosuchfile 0 1} m] [string match {couldn't open "nosuchfile": *} $m]
+    close $cl; close $sv
+    removeFile net-sendfile.bin
+    set r
+} -result {4 4 {51 52 53 54} 2 2 {56 57} 1 1}
+
+test net-2.1 {compiled: recv on the local in place (no call out), strict and -grow, linked and shared variables} -constraints {net mirBackend} -body {
+    namespace eval ::nc {
+        namespace import ::tjit::data::vec ::tjit::net::*
+        tjit::proc strict {cl sv} {
+            set b [vec new byte 6 46]
+            sendall $cl abc
+            set k [recv $sv b 2 3]
+            list $k [vec list $b]
+        }
+        tjit::proc grow {cl sv} {
+            sendall $cl "hello world"
+            set n 0
+            while {$n < 11} { incr n [recv $sv g $n 4 -grow] }
+            list [vec len $g] [vec list $g]
+        }
+        tjit::proc glob {cl sv} {
+            global GB
+            sendall $cl xy
+            recv $sv GB 0 2
+        }
+        tjit::proc shared {cl sv} {
+            set b [vec new byte 3]
+            set c $b
+            sendall $cl q
+            recv $sv b 0 1
+            list [vec list $b] [vec list $c]
+        }
+        tjit::proc err {sv} {
+            set b [vec new byte 2]
+            recv $sv b 1 4
+        }
+    }
+    lassign [sockPair] cl sv
+    set r {}
+    lappend r [::nc::strict $cl $sv] [::nc::grow $cl $sv]
+    set ::GB [vec new byte 3]
+    lappend r [::nc::glob $cl $sv] [vec list $::GB]
+    lappend r [::nc::shared $cl $sv]
+    lappend r [catch {::nc::err $sv} m] $m
+    lappend r [lsearch -all -inline -index 5 [dict get [tjit::report ::nc::grow] calls] recv]
+    close $cl; close $sv
+    set r
+} -cleanup { namespace delete ::nc; unset -nocomplain ::GB } -result {{3 {46 46 97 98 99 46}} {11 {104 101 108 108 111 32 119 111 114 108 100}} 2 {120 121 0} {{113 0 0} {0 0 0}} 1 {offset 1 + length 4 out of range for b (2 bytes)} {}}
+
+test net-2.2 {compiled: send, sendall, sendfile are direct calls; integer offsets; errors} -constraints {net mirBackend} -body {
+    set f [makeFile "" net-sendfile2.bin]
+    set h [open $f wb]; puts -nonewline $h 0123456789; close $h
+    namespace eval ::nd {
+        namespace import ::tjit::data::vec ::tjit::net::*
+        tjit::proc io {cl sv f} {
+            set out [vec from uint8 {0 1 2 3 4 5}]
+            set b [vec new byte 16]
+            set r {}
+            set off 1
+            lappend r [send $cl $out $off 2]
+            lappend r [sendall $cl $out 4]
+            lappend r [sendall $cl abcdef 1 2]
+            lappend r [sendall $cl xyz]
+            lappend r [sendfile $cl $f 8 2]
+            set got 0
+            while {$got < 11} { incr got [recv $sv b $got [expr {16 - $got}]] }
+            lappend r [vec list $b]
+        }
+        tjit::proc bad {cl what} {
+            switch -- $what {
+                range { send $cl abc 2 5 }
+                neg { sendall $cl abc 0 -1 }
+                file { sendfile $cl /nonexistent/x 0 1 }
+                dbl { set x 1.5; send $cl abc 0 [expr {int($x)}] -dontwait }
+            }
+        }
+    }
+    lassign [sockPair] cl sv
+    set r [::nd::io $cl $sv $f]
+    foreach w {range neg file dbl} { lappend r [catch {::nd::bad $cl $w} m] $m }
+    lappend r [lmap c [dict get [tjit::report ::nd::io] calls] {
+        if {[dict get $c command] ni {send sendall sendfile recv}} continue; set c }]
+    close $cl; close $sv
+    removeFile net-sendfile2.bin
+    set r
+} -cleanup { namespace delete ::nd } -result {2 2 2 3 2 {1 2 4 5 98 99 120 121 122 56 57 0 0 0 0 0} 1 {offset 2 + length 5 out of range for data (3 bytes)} 1 {bad offset 0 or length -1} 1 {couldn't open "/nonexistent/x": no such file or directory} 0 1 {}}
+
+cleanupTests

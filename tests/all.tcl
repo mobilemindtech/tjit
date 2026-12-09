@@ -2,12 +2,12 @@
 #
 #   tclsh9.0 tests/all.tcl ?suite ...?
 #
-# Environment (JT_BACKEND, JT_LINT, JITC_PATH) is passed through.  tcltest's
+# Environment (JT_LINT, JT_CACHE) is passed through.  tcltest's
 # cleanupTests does not set an exit status, so the summary line of each suite
 # is checked here, along with JT_LINT reports.
 
 set here [file dirname [file normalize [info script]]]
-set suites [expr {[llength $argv] ? $argv : {signature compile strings calls vars numbers cache ffi vec}}]
+set suites [expr {[llength $argv] ? $argv : {signature compile strings calls vars numbers cache ffi vec net}}]
 set tclsh [info nameofexecutable]
 set bad {}
 foreach s $suites {

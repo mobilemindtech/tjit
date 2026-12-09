@@ -481,7 +481,7 @@ test tail-1.1 {tailcall: same results as Tcl (itself as a loop, other procedures
     set bad
 } -result {}
 
-testConstraint mirBackend [expr {[dict get $::tjit::config -backend] eq "mir"}]
+testConstraint mirBackend $::tjit::available
 test tail-1.2 {a tailcall chain of any length, also under a direct call between tjit::procs} -constraints mirBackend -body {
     namespace eval ::tck {
         tjit::proc ev {n:int} int { if {$n == 0} { return 1 }; tailcall od [expr {$n-1}] }

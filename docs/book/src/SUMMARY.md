@@ -8,6 +8,7 @@
 - [Calling Tcl and the tjit::tcl hatch](calls.md)
 - [Calling C libraries](ffi.md)
 - [Typed vectors](vectors.md)
+- [Sockets](net.md)
 - [Errors and divergences from Tcl](errors.md)
 - [Performance](performance.md)
 - [Command reference](reference.md)

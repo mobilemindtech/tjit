@@ -2,7 +2,7 @@
 #
 # Each tjit::proc gets two entry points:
 #   static int JT<i>(Tcl_Interp*, RT *rv, PT p0, ...)   typed, used by other tjit::procs
-#   int JTC<i>(void*, Tcl_Interp*, int, Tcl_Obj *const[]) Tcl_ObjCmdProc, bound with jitc::bind
+#   int JTC<i>(void*, Tcl_Interp*, int, Tcl_Obj *const[]) Tcl_ObjCmdProc, bound with jtmir::bind
 #
 # Value representation in C:
 #   int, char (codepoint, -1 = "")  Tcl_WideInt      double  double
@@ -1377,6 +1377,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     vec { append c [VecC $res $argv $base $P] }
+                    net { append c [NetC $res $argv $base $P] }
                     ffi { append c [FfiC $res $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs "" [lindex $res 2]] }
                     xcall - escape {
@@ -1402,6 +1403,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 # changed representation (the data becomes a byte array)
                 set noTcl [expr {[lindex $res 0] in {mathfunc ffi}
                     || ([lindex $res 0] eq "vec" && ([llength $res] < 3 || [dict get $localT [lindex $res 2]] ne "link"))
+                    || ([lindex $res 0] eq "net" && [lindex $res 1] eq "recv" && [dict get $localT [lindex $res 3]] ne "link")
                     || ([lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd" && [dict get [lindex $res 2] cmd] eq "binscan")}]
                 append c [expr {$noTcl ? [RefreshFor] : [RefreshAll]}]
             }
@@ -1775,6 +1777,8 @@ proc ::tjit::codegen::FfiC {res argv base} {
         if {[dict get $p lenidx] >= 0} { return [dict get [set $which] [dict get $p lenidx]] }
         return [dict get $p len]
     }
+    # the offset of a parameter (offset.NAME, converted in conv1), or 0
+    proc OffOf {p} { expr {[dict get $p offidx] >= 0 ? "_fa[dict get $p offidx]" : 0} }
     set j 0
     foreach av [lrange $argv 0 $nfix-1] p $ps {
         lassign $av kk v
@@ -1782,6 +1786,17 @@ proc ::tjit::codegen::FfiC {res argv base} {
         set k [dict get $p kind]
         if {[dict get $p out]} {
             set lv [lindex $outs $oi]; incr oi
+            if {[dict get $p dir] eq "into"} {
+                # the C function writes into the variable's vector (made its
+                # own first), at the offset
+                set code [expr {$k eq "buf" ? 0 : [dict get $p elem code]}]
+                append decls "void *_fI$j = NULL; "
+                append conv2 "if (jt_ffi_into(interp, &v$lv, [cstr [dict get $p name]], $code, [OffOf $p], [LenOf $p lenIn], &_fI$j) != TCL_OK) goto $fl; "
+                lappend cargs "($ct)_fI$j"
+                append after [RefreshVar $lv]
+                incr j
+                continue
+            }
             set io [expr {[dict get $p dir] eq "inout"}]
             if {$io} {
                 append decls "Tcl_Obj *_fi$j = v$lv; "
@@ -1849,9 +1864,9 @@ proc ::tjit::codegen::FfiC {res argv base} {
             continue
         }
         switch -- $k {
-            int - double {
-                set dt [expr {$k eq "int" ? "int" : "double"}]
-                set a [expr {$k eq "int" ? "_fa$j" : "_fd$j"}]
+            int - double - offset {
+                set dt [expr {$k eq "double" ? "double" : "int"}]
+                set a [expr {$dt eq "int" ? "_fa$j" : "_fd$j"}]
                 append decls "[expr {$dt eq "int" ? "Tcl_WideInt" : "double"}] $a = 0; "
                 if {[K $v] eq "num"} {
                     lassign [NumSlot $kk] nt ni nd
@@ -1868,6 +1883,8 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 } else {
                     append conv1 "$a = [coerce [E $kk $v] [K $v] $dt]; "
                 }
+                # an offset is checked with its parameter's length, not passed
+                if {$k eq "offset"} { incr j; continue }
                 if {$dt eq "int"} {
                     set neg [expr {[string match unsigned* $ct] || $ct eq "size_t" ? "$a < 0 || " : ""}]
                     append conv1 "if (${neg}(Tcl_WideInt)($ct)$a != $a) \{ jt_ffi_range(interp, $a, [cstr $ct]); goto $fl; \} "
@@ -1882,10 +1899,18 @@ proc ::tjit::codegen::FfiC {res argv base} {
             bytes {
                 lassign [Obj $kk $v] p1 o p2
                 append box $p1; append post $p2
-                append decls "const unsigned char *_fb$j = NULL; "
-                # a typed vector (§53): its memory
-                append conv1 "if (!(_fb$j = jt_ffi_bytes(interp, $o))) goto $fl; "
-                lappend cargs "_fb$j"
+                if {[dict get $p offidx] >= 0 || [dict get $p len] ne ""} {
+                    # at an offset, or of a length: checked against the size
+                    set n [expr {[dict get $p len] eq "" ? -1 : [LenOf $p lenIn]}]
+                    append decls "void *_fb$j = NULL; "
+                    append conv2 "if (jt_ffi_at(interp, $o, [cstr [dict get $p name]], 0, [OffOf $p], $n, &_fb$j) != TCL_OK) goto $fl; "
+                    lappend cargs "(const unsigned char *)_fb$j"
+                } else {
+                    append decls "const unsigned char *_fb$j = NULL; "
+                    # a typed vector (§53): its memory
+                    append conv1 "if (!(_fb$j = jt_ffi_bytes(interp, $o))) goto $fl; "
+                    lappend cargs "_fb$j"
+                }
             }
             pointer {
                 lassign [Obj $kk $v] p1 o p2
@@ -1911,7 +1936,10 @@ proc ::tjit::codegen::FfiC {res argv base} {
                 # a declared length bounds the list
                 set cap [expr {[dict get $p len] eq "" ? -1 : [LenOf $p lenIn]}]
                 set es [dict get $p elem sname]
-                if {$es eq ""} {
+                if {[dict get $p offidx] >= 0} {
+                    # at an offset: a vector of the element type, its memory
+                    append conv2 "if (jt_ffi_at(interp, $o, [cstr [dict get $p name]], [dict get $p elem code], [OffOf $p], $cap, &_fA$j) != TCL_OK) goto $fl; "
+                } elseif {$es eq ""} {
                     # a typed vector of the element type (§53): its memory
                     set ec [dict get $p elem code]
                     append decls "void *_fV$j = NULL; "
@@ -3863,6 +3891,71 @@ proc ::tjit::codegen::DictWithStkC {pc stack P calls mirrors} {
     set c [Escape [dict get $calls $pc] $base "" $argv [dict get $P ns] {} [dict getdef $mirrors $pc {}] $P]
     append c "  JT_DROP([slot $base obj]);\n"
     append c [RefreshAll]
+    return $c
+}
+
+# tjit::net (design.md §55): res {net SUB FLAGS VAR} (VAR -1 but for recv).
+#   recv CHAN VAR OFFSET LENGTH ?OPTION ...?  the vector of the local (or
+#                                             linked variable), in place
+#   send CHAN DATA OFFSET LENGTH ?-dontwait?
+#   sendall CHAN DATA ?OFFSET? ?LENGTH?
+#   sendfile CHAN FILE OFFSET LENGTH
+# OFFSET and LENGTH as C integers; the result an int
+proc ::tjit::codegen::NetC {res argv base P} {
+    variable curLocalT
+    lassign $res - sub flags vv
+    set E_out [label E_out]
+    set drops [Drops [concat {*}$argv]]
+    set pre ""; set post ""; set conv ""
+    # the channel, and DATA / FILE: objects
+    set os {}
+    foreach i [expr {$sub eq "recv" ? {0} : {0 1}}] {
+        lassign [lindex $argv $i] k x
+        lassign [Obj $k $x] p1 o p2
+        append pre $p1; append post $p2
+        lappend os $o
+    }
+    # OFFSET, LENGTH: integers (sendall: 0 and the rest by default)
+    set ints {}
+    foreach i {2 3} def {0 JT_NET_REST} {
+        set a _na$i
+        lappend ints $a
+        if {$i >= [llength $argv]} { append conv "Tcl_WideInt $a = $def; "; continue }
+        lassign [lindex $argv $i] k x
+        append conv "Tcl_WideInt $a = 0; "
+        switch -- [K $x] {
+            num {
+                lassign [NumSlot $k] nt ni nd
+                append conv "if (_rc == TCL_OK && jt_num_int(interp, $nt, $ni, $nd, &$a) != TCL_OK) _rc = TCL_ERROR; "
+            }
+            obj - char {
+                lassign [Obj $k $x] p1 o p2
+                append pre $p1; append post $p2
+                append conv "if (_rc == TCL_OK && Tcl_GetWideIntFromObj(interp, $o, &$a) != TCL_OK) _rc = TCL_ERROR; "
+            }
+            default { append conv "$a = [coerce [E $k $x] [K $x] int]; " }
+        }
+    }
+    lassign $ints off len
+    set ch [lindex $os 0]; set data [lindex $os 1]
+    set refresh ""
+    switch -- $sub {
+        recv {
+            set L [cstr [::tjit::analyze::VarName $P $vv]]
+            if {[dict get $curLocalT $vv] eq "link"} {
+                set call "jt_net_precv(interp, &vp$vv, v$vv, $L, $ch, $off, $len, $flags, &_r)"
+            } else {
+                set call "jt_net_recv(interp, &v$vv, $L, $ch, $off, $len, $flags, &_r)"
+                set refresh [RefreshVar $vv]
+            }
+        }
+        send { set call "jt_net_send(interp, $ch, $data, $off, $len, $flags, &_r)" }
+        sendall { set call "jt_net_sendall(interp, $ch, $data, $off, $len, &_r)" }
+        sendfile { set call "jt_net_sendfile(interp, $ch, $data, $off, $len, &_r)" }
+    }
+    set c "  \{ ${pre}Tcl_WideInt _r = 0; int _rc = TCL_OK; $conv\n    if (_rc == TCL_OK) _rc = $call;$post"
+    append c " if (_rc != TCL_OK) goto $E_out;$drops [slot $base int] = _r; \}\n"
+    append c $refresh
     return $c
 }
 

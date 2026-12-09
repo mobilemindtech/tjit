@@ -687,6 +687,30 @@ proc ::tjit::analyze::vtype {t} {
     }
 }
 
+# a tjit::net call that compiles to a direct C call: {net SUB FLAGS}, or ""
+# (the command, which reports bad arguments): the argument count right,
+# recv's variable a literal name, the options literal
+proc ::tjit::analyze::NetForm {sub argv} {
+    set n [llength $argv]
+    switch -- $sub {
+        recv {
+            if {$n < 4 || ![HasA [lindex $argv 1] text] || [string match *::* [A [lindex $argv 1] text]]} { return "" }
+            set allowed {-peek -dontwait -grow}
+        }
+        send { if {$n < 4} { return "" }; set allowed {-peek -dontwait} }
+        sendall { if {$n < 2 || $n > 4} { return "" }; set allowed {} }
+        sendfile { if {$n != 4} { return "" }; set allowed {} }
+    }
+    set fl 0
+    foreach w [lrange $argv 4 end] {
+        set x [expr {[HasA $w text] ? [lsearch -exact $allowed [A $w text]] : -1}]
+        # -peek is not an option of send: the command reports it
+        if {$x < 0 || ($sub eq "send" && $x == 0)} { return "" }
+        set fl [expr {$fl | (1 << $x)}]
+    }
+    list net $sub $fl
+}
+
 # Resolve a command used in an invokeStk:
 #   {mathfunc NAME}   built-in math function, compiled inline
 #   {call FQ}         tjit::proc of the same module: direct C call
@@ -736,6 +760,11 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
                     ? [A [lindex $argv 1] text] : ""}]
                 # set/push on a qualified variable: the command, in Tcl
                 if {![string match *::* $vn]} { return [list vec $vsub] }
+            }
+            # tjit::net (§55): direct C calls to libjtmir's functions
+            if {[regexp {^::tjit::net::(recv|send|sendall|sendfile)$} [namespace origin $c] -> nsub]} {
+                set nres [NetForm $nsub $argv]
+                if {$nres ne ""} { return $nres }
             }
             break
         }
@@ -1766,6 +1795,38 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 switch -- [lindex $res 0] {
                     upvarStk - builtin { }
                     mathfunc { lappend stack [mathfunc $P $pc [lindex $res 1] [lrange $words 1 end]] }
+                    net {
+                        # tjit::net::recv CHAN VAR OFFSET LENGTH ?OPTION ...?,
+                        # send CHAN DATA OFFSET LENGTH ?-dontwait?, sendall CHAN
+                        # DATA ?OFFSET? ?LENGTH?, sendfile CHAN FILE OFFSET LENGTH
+                        set nsub [lindex $res 1]
+                        set nargv [lrange $words 1 end]
+                        needStr $P $pc [lindex $nargv 0] "channel of $nsub"
+                        foreach w [lrange $nargv 2 3] {
+                            if {[needNum $P $pc $w "offset or length of $nsub"] eq "double"} { Err $P $pc "the offset and length of $nsub are integers, got double" }
+                        }
+                        if {$nsub ne "recv"} {
+                            needStr $P $pc [lindex $nargv 1] "data of $nsub"
+                            set nv -1
+                        } else {
+                            set nw [A [lindex $nargv 1] text]
+                            if {[string match *(* $nw]} { Err $P $pc "recv into an array element: use a scalar variable" }
+                            set nv [lsearch -exact [lmap x [dict get $P bc vars] {dict get $x name}] $nw]
+                            if {$nv < 0} { Err $P $pc "recv into \"$nw\": not a local variable of the procedure" }
+                            switch -- [dict get $localT $nv] {
+                                larray { Err $P $pc "recv into an array (the buffer is a vec, a scalar value)" }
+                                link { NeedLinked $P $pc $localT $assigned $nv }
+                                default {
+                                    SetVar $P $pc localT changed $nv obj
+                                    if {![dict exists $assigned $nv]} { dict set nullable $nv 1 }
+                                    dict set assigned $nv 1
+                                    set stack [unalias $stack $nv]
+                                }
+                            }
+                        }
+                        dict set calls $pc [list net $nsub [lindex $res 2] $nv]
+                        lappend stack [V int]
+                    }
                     vec {
                         # ::tjit::data::vec get V I | len V | set VAR I X | push VAR X ?X ...?
                         set vsub [lindex $res 1]
@@ -1839,7 +1900,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                                 if {$ffV >= 0 && [dict get $localT $ffV] in {link larray}} {
                                     Err $P $pc "$ffWhat is an output: give a local variable, not a linked one"
                                 }
-                                if {$ffV < 0 && [dict get $ffP dir] eq "inout"} {
+                                if {$ffV < 0 && [dict get $ffP dir] in {inout into}} {
                                     Err $P $pc "$ffWhat is read and set: give a local variable that holds its value"
                                 }
                                 lappend ffOuts $ffV
@@ -1851,7 +1912,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                                 continue
                             }
                             switch -- [dict get $ffP kind] {
-                                int { if {[needNum $P $pc $ffW $ffWhat] eq "double"} { Err $P $pc "$ffWhat is an integer, got double" } }
+                                int - offset { if {[needNum $P $pc $ffW $ffWhat] eq "double"} { Err $P $pc "$ffWhat is an integer, got double" } }
                                 double { needNum $P $pc $ffW $ffWhat }
                                 default { needStr $P $pc $ffW $ffWhat }
                             }

@@ -9,10 +9,9 @@
 # annotations: the package's code as it is.
 
 set here [file dirname [file normalize [info script]]]
-set jitc [expr {[info exists env(JITC_PATH)] ? $env(JITC_PATH) : [file normalize [file join $here .. .. jitc build09]]}]
 set tcllib [expr {[llength $argv] ? [lindex $argv 0] : [file normalize [file join $here .. .. tcllib modules]]}]
 set only [lrange $argv 1 end]
-set auto_path [linsert $auto_path 0 $jitc [file join $here .. lib] $tcllib]
+set auto_path [linsert $auto_path 0 [file join $here .. lib] $tcllib]
 package require tjit
 
 # ---------------------------------------------------------------- jitize
@@ -120,7 +119,7 @@ set refs {
     crc32 {zlib crc32 $data64}
 }
 
-puts "Tcl [info patchlevel], backend [tjit::configure -backend], options [tjit::configure -opt]"
+puts "Tcl [info patchlevel], options [tjit::configure -opt]"
 puts [format "%-11s %10s %10s %8s %9s %10s  %s" case interp(ms) jit(ms) speedup compile procs result]
 foreach {name pkg nss runs work} $cases {
     if {[llength $only] && $name ni $only} continue

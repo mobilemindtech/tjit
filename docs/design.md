@@ -888,9 +888,9 @@ fixado num commit.
   literais estáticas, §15).
 - **Erros de compilação** (bugs do gerador, em princípio) vêm com a linha
   do C e um `^` na coluna. Símbolos não resolvidos dão `JTMIR LINK`.
-- `tjit::dump mir NOME` mostra o MIR do módulo nos dois backends.
-- `tjit::configure -backend mir|jitc` escolhe o backend (`$JT_BACKEND`
-  também). A ordem padrão é mir, depois jitc.
+- `tjit::dump mir NOME` mostra o MIR do módulo.
+- (Havia `tjit::configure -backend mir|jitc` e `$JT_BACKEND`; saíram com
+  o jitc, §56.)
 
 ### Build
 
@@ -1881,9 +1881,9 @@ macOS arm64 (`macos-latest`) e x86_64 (`macos-15-intel`) e Windows x86_64
   `package require` acha pacotes num subdiretório de uma entrada do
   `auto_path` (no Fedora, `/usr/lib64/tcl9.0`; num Tcl compilado da fonte,
   `PREFIX/lib/tcl9.0`). `PKGDIR` e `DESTDIR` mudam isso.
-- O pacote instalado são os `.tcl`, `rt.h`, `rt_impl.c` (backend jitc),
-  `rt_tcl.h` (gerado para a plataforma) e a `libjtmir`; nada mais do
-  repositório é usado em tempo de execução.
+- O pacote instalado são os `.tcl`, `rt.h`, `rt_tcl.h` (gerado para a
+  plataforma) e a `libjtmir`; nada mais do repositório é usado em tempo
+  de execução. (O `rt_impl.c` ia junto para o backend jitc, até o §56.)
 - `release.yml`: num tag `vX.Y`, o pacote é compilado com o Tcl 9.0.4 (só
   cabeçalhos e stubs: o binário serve a qualquer Tcl 9) nas cinco
   plataformas, passa pelo `tools/smoke.tcl`, e vira um `.tar.gz` (zip no
@@ -2344,3 +2344,136 @@ para 1M inteiros) e cada mudança aloca.
 Medidas (1M elementos, `tjit::proc`): preencher com `vec set` 18 ms contra
 91 ms com `lappend`; soma por índice com `vec get` 5,8 ms; `foreach` 11,6 ms
 (lista: 12,6 ms).
+
+## 54. Offsets e escrita direta em vetores (`offset.P`, `:into`)
+
+Para `send`/`recv` num buffer pré-alocado (um servidor que reaproveita o
+mesmo buffer por conexão), faltavam duas coisas: escrever **dentro** de um
+vetor existente (o `bytes[LEN]:out` sempre entrega um byte array novo) e
+apontar para o meio dele.
+
+- **`P:offset.ALVO`**: um parâmetro só do Tcl, que não vai ao C: um
+  inteiro somado ao endereço do parâmetro ALVO (bytes para `bytes`,
+  elementos para `T[]`). ALVO é uma entrada `bytes`, uma entrada `T[]`
+  numérica ou um parâmetro `:into`; um offset por alvo. No codegen é
+  convertido como um int (`_faJ`, em `conv1`) e não entra em `cargs`;
+  `Proto` o omite. Na análise é exigido como número inteiro.
+- **`:into`** (`bytes[LEN]` ou `T[LEN]` numérico): a variável (nome
+  literal de local, como `out`, que precisa existir) tem um vetor; o C
+  escreve na memória dele. `jt_ffi_into` (em `conv2`, sobre `&vN`)
+  converte o valor (`jt_vec_of`), confere o tipo do elemento (para `T[]`;
+  `bytes` aceita qualquer vetor, em bytes), confere `off + LEN` contra o
+  tamanho *antes* de mexer, e então `jt_vec_own`: no lugar se a variável é
+  a única dona, senão a variável ganha uma cópia, como `vec set`. Depois
+  só `RefreshVar` (o objeto já é o da variável).
+- **Entradas com tamanho**: `bytes[LEN]` sem `out` agora é uma entrada de
+  pelo menos `LEN` bytes (antes era erro). Uma entrada `bytes` com offset
+  ou com `LEN`, ou uma `T[]` com offset, passa por `jt_ffi_at`, que confere
+  `off` e `off + LEN` contra o tamanho (`TJIT VEC RANGE`); `bytes` aceita
+  vetor ou byte array, `T[]` com offset exige um vetor do tipo do elemento
+  (uma lista de números é convertida). Sem isso um `send` com `n` maior
+  que o buffer lia além do fim.
+- **Wrapper interpretado**: o `upvar` + `__tmp_P` do `inout` deixaria o
+  vetor com duas referências (a variável de quem chama e `__tmp_P`), e
+  `jt_vec_own` copiaria a cada chamada. Para `:into` o wrapper esvazia a
+  variável de quem chama durante a chamada (`set __out_P {}`) e a devolve
+  depois, também em erro (`catch` + `return -options`). Com o `catch` o
+  resultado deixa de ser tipado: o wrapper não declara tipo de retorno
+  (`tjit::proc`s chamam a função C direto, não o wrapper).
+
+Medida: 2000 `recv` de 1 byte num vetor de 16 MB, cada um no seu offset:
+35–45 ms compilado, 140 ms pelo comando (com a alocação do vetor): sem
+cópia por chamada.
+
+## 55. Sockets sem declarações: `::tjit::net`
+
+`offset.P`/`:into` (§54) resolvem o buffer, mas cada programa ainda
+declarava `send`/`recv`, e a FFI não alcança o resto: o nome da biblioteca
+e as assinaturas mudam por sistema (o `sendfile` do Linux, do macOS e do
+FreeBSD são três), o `errno` não volta ao Tcl (`-1` não distingue `EAGAIN`
+de `ECONNRESET`), e as flags são números que mudam por sistema
+(`MSG_DONTWAIT`).
+
+- **Comandos em C na libjtmir** (`rt_impl.c`, parte `JT_AOT`):
+  `recv CHAN VAR OFF LEN ?-peek? ?-dontwait? ?-grow?`,
+  `send CHAN DATA OFF LEN ?-dontwait?`, `sendall CHAN DATA ?OFF? ?LEN?`,
+  `sendfile CHAN FILE OFF LEN`. Não procs sobre a FFI: uma proc que
+  recebe o nome da variável precisaria de `upvar`, e o `:into` exige uma
+  local; o custo de um comando (~100 ns) some perto da syscall.
+- **CHAN**: canal Tcl (`Tcl_GetChannelHandle`, com as checagens do
+  `chanfd`: saída bufferizada esvaziada, entrada lida adiantado é erro
+  `TJIT NET BUFFERED`) ou fd inteiro. **Erros**: `Tcl_PosixError`
+  (`POSIX EPIPE ...`), `EINTR` repetido, `EAGAIN` devolve `-1`;
+  `MSG_NOSIGNAL` (ou `SO_NOSIGPIPE`) evita o `SIGPIPE`. `sendall` e
+  `sendfile` esperam com `poll` num socket não bloqueante. `sendfile`
+  aceita canal ou nome de arquivo (aberto e fechado na chamada), usa o
+  offset explícito (a posição do arquivo não muda), e cai para
+  `pread`+`send` onde não há `sendfile`.
+- **Limite do buffer**: estrito por padrão (`OFF + LEN` além do vetor é
+  `TJIT VEC RANGE`): sem alocação escondida, e o buffer é o limite de uma
+  requisição. `-grow` (opcional) reserva dobrando a capacidade, zera um
+  buraco entre o fim e `OFF`, e o comprimento passa a ser o fim do que
+  chegou. Variável inexistente ou `""` vira um vetor `uint8` vazio (o `""`
+  troca só a representação interna, então pode ser compartilhado).
+  `recv` exige vetor de bytes (`uint8`/`int8`); `send` aceita qualquer
+  vetor, em bytes, ou byte array.
+- **No lugar**: o núcleo (`jt_net_recvv`) trabalha num slot que segura uma
+  referência, via `jt_vec_own` (copia só se compartilhado). Pelo comando e
+  por variáveis ligadas, o padrão de `jt_tv_pvec`: se só a variável segura
+  o valor, opera nele sem a nossa referência, o que impede trocá-lo (por
+  isso o `""` não é substituído, e sim convertido); depois
+  `Tcl_ObjSetVar2` (traces disparam).
+- **Compilado**: `resolve` reconhece os quatro comandos (por
+  `namespace origin`; `NetForm`: número de argumentos certo, opções
+  literais, e para `recv` nome de variável literal) → `{net SUB FLAGS}`;
+  senão fica o comando, que reporta o erro. Offset e comprimento viram
+  inteiros C (`jt_num_int`/`Tcl_GetWideIntFromObj`/coerção), sem objeto
+  por chamada; o `sendall` sem comprimento passa `JT_NET_REST`. Para
+  `recv` a análise trata a variável como o `vec set` (local vira obj,
+  nullable; link via `NeedLinked`) e `NetC` emite
+  `jt_net_recv(interp, &vN, ...)` (local) ou `jt_net_precv(... &vpN ...)`
+  (link); os outros, `jt_net_send`/`sendall`/`sendfile`. Comando e código
+  compilado usam as mesmas funções C, da libjtmir, chamadas pela tabela de
+  símbolos como os outros helpers. (Enquanto havia o jitc, passavam por um
+  ponteiro estático, porque o runtime colado no módulo não as tinha; §56.)
+
+Medida: um `send` e um `recv` de 1 byte num socket local, 100.000 vezes:
+1,78 s numa proc comum, 1,67 s num `tjit::proc` (~17 µs o par, quase tudo
+syscall).
+
+Windows (`ws2_32`, `SOCKET`, `TransmitFile`) fica para depois: os
+comandos existem e dão erro.
+
+## 56. Só o backend mir: remoção do jitc
+
+O jitc (pacote de terceiros, libslimcc + MIR) começou como o único backend
+e virou opcional no §19, quando a libjtmir passou a compilar o mesmo C mais
+rápido, com menos memória e uma dependência só. Manter os dois custava em
+cada recurso novo: o runtime existia em dois arranjos (compilado na
+libjtmir, ou colado como texto em cada módulo, sem stubs internos), e
+recursos que dependem da libjtmir (FFI, `tjit::net` compilado, cache de MIR
+binário) tinham que ser recusados ou desviados no jitc.
+
+O que saiu:
+
+- `tjit::configure -backend` e `$JT_BACKEND`; `::tjit::backends`. O pacote
+  carrega a libjtmir; sem ela (não compilada), `tjit::proc` define procs
+  comuns, como antes (`::tjit::available`).
+- Em `CompileModule`, o caminho `jitc::symbols`/`jitc::bind`; em
+  `tjit::dump mir`, o `jitc::dump`; `RuntimeText` sem argumento (sempre
+  `rt_tcl.h` + `rt.h`, ou `<tcl.h>` + `rt.h` se o cabeçalho mínimo é de
+  outro Tcl major). A chave do cache não tem mais o backend (versão 2).
+- `rt_impl.c` só é compilado dentro da libjtmir: sem o `#ifdef JT_AOT` em
+  volta dos includes e do tipo `vec`/`tjit::net`, sem o ramo sem stubs
+  (links por nome), e as funções do `tjit::net` chamadas direto pelo código
+  compilado. `rt.h`: `JT_FN` é `extern` por padrão. `JT_AOT` continua: separa
+  a libjtmir dos módulos (os estáticos por módulo: `jt_depth`, `jt_refs`,
+  `jt_tail_cmd`). O `make install` não leva mais o `rt_impl.c`.
+- `JT_LINT` compila o C gerado só no arranjo real (`rt_tcl.h` + `rt.h`);
+  o arranjo "full" (`<tcl.h>` + `rt.h` + `rt_impl.c`) era o do jitc. O
+  `rt_impl.c` continua com `-Wall -Wextra` no build da libjtmir.
+- Testes e benchmarks: sem `JITC_PATH` no `auto_path`; a restrição
+  `mirBackend` passou a ser `::tjit::available`; `bench/json.tcl` perdeu a
+  comparação com `jitclib::json_check` (C do re2c compilado pelo jitc).
+
+As seções anteriores que falam do jitc ficam como histórico.

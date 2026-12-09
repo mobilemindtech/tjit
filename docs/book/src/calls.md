@@ -95,9 +95,8 @@ result is the procedure's result.
 
 - **A tailcall of any other command** runs after the procedure has
   returned, so a chain of tailcalls between procedures (a state machine,
-  mutual recursion) also runs in constant stack. With the `mir` backend
-  the chain has no length limit, as in Tcl; with the `jitc` backend it
-  is bounded by Tcl's nesting limit (about 1000).
+  mutual recursion) also runs in constant stack. The chain has no length
+  limit, as in Tcl.
 - `tailcall` inside `catch` or `try` is refused.
 
 ## The tjit::tcl hatch

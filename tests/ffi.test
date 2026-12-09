@@ -1,7 +1,7 @@
 # ffi.test -- C functions of other libraries: tjit::clib, tjit::cfunc
 source [file join [file dirname [file normalize [info script]]] common.tcl]
 
-testConstraint mirBackend [expr {[dict get $::tjit::config -backend] eq "mir"}]
+testConstraint mirBackend $::tjit::available
 # the C library and libm of this platform
 set libc {libc.so.6 libc.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
 set libm {libm.so.6 libm.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
@@ -450,5 +450,72 @@ test ffi-6.3 {sendfile: a file to a socket without passing through Tcl} -constra
     close $fh; close $cl; close $sv; file delete $path
     list $sent [string length $got] [string range $got 199990 end]
 } -cleanup { rename ::ffs_sendfile ""; rename ::ffs_recv "" } -result {200000 200000 0123456789}
+
+test ffi-6.4 {send from a vec at an offset, recv into a vec at an offset (into), from Tcl and compiled} -constraints {libc unix} -body {
+    namespace eval ::ffv {
+        namespace import ::tjit::data::vec
+        tjit::cfunc c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
+        tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+        # the whole message, two bytes at a time, each at its offset
+        tjit::proc relay {from to data} {
+            set b [vec new byte [vec len $data]]
+            set off 0
+            while {$off < [vec len $data]} {
+                set n [expr {min(2, [vec len $data] - $off)}]
+                send $from $data $off $n 0
+                incr off [recv $to b $off $n 0]
+            }
+            vec list $b
+        }
+    }
+    lassign [sockPair] cl sv
+    set cfd [tjit::chanfd $cl write]; set sfd [tjit::chanfd $sv read]
+    set r {}
+    set out [::tjit::data::vec from uint8 {0 0 72 105 33}]
+    lappend r [::ffv::send $cfd $out 2 3 0]
+    set buf [::tjit::data::vec new byte 6 46]
+    set keep $buf
+    # buf held by keep too: buf gets a changed copy
+    lappend r [::ffv::recv $sfd buf 1 3 0] [::tjit::data::vec list $buf] [::tjit::data::vec list $keep]
+    lappend r [::ffv::relay $cfd $sfd [::tjit::data::vec from uint8 {1 2 3 4 5}]]
+    # a byte array at an offset
+    lappend r [::ffv::send $cfd abcdef 4 2 0] [::ffv::recv $sfd buf 0 2 0] [::tjit::data::vec list $buf]
+    close $cl; close $sv
+    set r
+} -cleanup { namespace delete ::ffv } -result {3 3 {46 72 105 33 46 46} {46 46 46 46 46 46} {1 2 3 4 5} 2 2 {101 102 105 33 46 46}}
+
+test ffi-6.5 {into and offset: numeric arrays, range checks, declaration errors} -constraints libc -body {
+    namespace eval ::ffw {
+        namespace import ::tjit::data::vec
+        tjit::cfunc c {memcpy cpy} {dst:int32[2]:into doff:offset.dst src:int32[2] soff:offset.src n:size_t} pointer
+        tjit::proc twice {d s} {
+            cpy d 0 $s 1 8
+            cpy d 2 $s 0 8
+            vec list $d
+        }
+    }
+    set r {}
+    set d [::tjit::data::vec new int32 4]
+    ::ffw::cpy d 1 [::tjit::data::vec from int32 {7 8 9}] 1 8
+    lappend r [::tjit::data::vec list $d] [::ffw::twice [::tjit::data::vec new int32 4] [::tjit::data::vec from int32 {1 2 3}]]
+    lappend r [catch {::ffw::cpy d 3 [::tjit::data::vec from int32 {1 2}] 0 8} m o] $m [dict get $o -errorcode] [::tjit::data::vec list $d]
+    lappend r [catch {::ffw::cpy d 0 [::tjit::data::vec from int32 {1 2}] 1 8} m] $m
+    set f [::tjit::data::vec new double 4]
+    lappend r [catch {::ffw::cpy f 0 [::tjit::data::vec from int32 {1 2}] 0 8} m] $m [::tjit::data::vec type $f]
+    lappend r [catch {::ffw::cpy nosuch 0 [::tjit::data::vec from int32 {1 2}] 0 8} m] $m
+    foreach decl {
+        {d:bytes[4]:into:retlen n:size_t}
+        {d:string[4]:into}
+        {d:int32[]:into}
+        {o:offset.nosuch d:bytes}
+        {d:string[] o:offset.d}
+        {d:bytes o:offset.d p:offset.d}
+        {d:bytes[4]:out o:offset.d}
+        {o:offset.d:out d:bytes}
+    } {
+        lappend r [catch {tjit::cfunc c {memset ::ffw::bad} $decl int} m] $m
+    }
+    set r
+} -cleanup { namespace delete ::ffw } -result {{0 8 9 0} {2 3 1 2} 1 {offset 3 + length 2 out of range for dst (4 elements)} {TJIT VEC RANGE} {0 8 9 0} 1 {offset 1 + length 2 out of range for src (2 elements)} 1 {dst must be a vec of int32, got a vec of double} double 1 {can't read "nosuch": no such variable} 1 {retlen is for output buffers, bytes[LEN]:out (d of memset)} 1 {into parameter d of memset must be bytes[LEN] or an array of numbers, T[LEN]} 1 {into array d of memset needs a length, T[LEN]} 1 {offset o of memset: no parameter nosuch} 1 {offset o of memset: d must be a bytes or numeric T[] input, or an into parameter} 1 {d of memset has two offsets} 1 {offset o of memset: d must be a bytes or numeric T[] input, or an into parameter} 1 {offset o of memset is a plain input, name:offset.PARAM}}
 
 cleanupTests

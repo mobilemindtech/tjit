@@ -129,6 +129,18 @@ memcmpi $x $x 12        ;# 0, no copy of either argument
 ```
 
 The function must not write into an input array: the vector is a Tcl value
-that other variables may share. To get numbers back, use an output array
-(`T[LEN]:out`, a list) or an output buffer (`bytes[LEN]:out`) and
-`vec frombytes`.
+that other variables may share. To have a C function write into a vector,
+declare the parameter `into` (`T[LEN]:into`, `bytes[LEN]:into`) and pass a
+variable name: the vector is changed in place when the variable holds the
+only reference, and copied first otherwise. A parameter `name:offset.P`
+points `P` into the middle of the vector, with the range checked:
+
+```tcl
+tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+set buf [vec new byte 4096]
+set k [recv $fd buf 100 512 0]     ;# up to 512 bytes into buf[100..611]
+```
+
+See [Offsets and writing into vectors](ffi.md#offsets-and-writing-into-vectors).
+Output arrays (`T[LEN]:out`, a list) and output buffers (`bytes[LEN]:out`,
+a new byte array, which `vec frombytes` converts) still work as before.

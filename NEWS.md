@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Only the `mir` backend**: the optional `jitc` backend is gone, with
+  `tjit::configure -backend` and `JT_BACKEND`. libjtmir (built with `make`)
+  is the backend; without it `tjit::proc` defines plain procs, as before.
+  The installed package no longer includes `rt_impl.c`. Compile cache
+  entries from earlier versions are not reused (new key).
+- **`::tjit::net`**: `recv`, `send`, `sendall` and `sendfile` on sockets
+  Tcl opened, with no C declarations. `recv CHAN VAR OFFSET LENGTH` writes
+  into the byte vector of a variable in place; `OFFSET + LENGTH` beyond it
+  is an error, so the buffer is the limit of what a server accepts, or,
+  with `-grow`, makes it longer. Errors are POSIX errors (`EPIPE`, no
+  `SIGPIPE`), `-1` means a non-blocking socket would block, flags are
+  options (`-peek`, `-dontwait`). `sendfile` takes a channel or a file
+  name. In a `tjit::proc`, `recv` is a direct C call on the variable.
+  Linux, macOS and the BSDs.
+- **FFI into typed vectors, at an offset**: a parameter `name:offset.P`
+  (not passed to C) offsets parameter P's address, and a new annotation
+  `into` (`bytes[LEN]:into`, `T[LEN]:into`) makes the C function write into
+  the vector held by a variable, in place when the variable holds the only
+  reference. With `send {fd:int buf:bytes[n] off:offset.buf n:size_t
+  flags:int}` and `recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t
+  flags:int}` a server sends from and receives into a preallocated buffer
+  with no copy. `off + LEN` is checked against the value's size
+  (`TJIT VEC RANGE`); an input `bytes[LEN]` is checked to hold `LEN` bytes.
 - **`binary scan`** runs in C: no Tcl frame, and with a format known at
   compile time (a literal, or built from literals and locals such as
   `"@${pos}cu"`) the fields go from the bytes straight into typed locals.

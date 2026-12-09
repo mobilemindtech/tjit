@@ -3,10 +3,7 @@ package require tcltest
 namespace import ::tcltest::*
 
 set ::jt_here [file dirname [file normalize [info script]]]
-# jitc: $JITC_PATH, else the in-tree meson build next to this repo
-set ::jt_jitc [expr {[info exists ::env(JITC_PATH)] ? $::env(JITC_PATH)
-                     : [file normalize [file join $::jt_here .. .. jitc build09]]}]
-set auto_path [linsert $auto_path 0 $::jt_jitc [file join $::jt_here .. lib]]
+set auto_path [linsert $auto_path 0 [file join $::jt_here .. lib]]
 package require tjit
 # the tests exercise the compiler: no compile cache on disk unless asked
 if {![info exists ::env(JT_CACHE)]} { tjit::configure -cache "" }
@@ -54,9 +51,8 @@ proc compileError {name arglist args} {
 }
 
 # JT_LINT=1: also compile every generated module with gcc -Wall (catches C
-# bugs such as macro variable capture that MIR silently accepts), in both
-# arrangements: rt.h + rt_impl.c on <tcl.h> (jitc), and rt.h on the minimal
-# rt_tcl.h (mir)
+# bugs such as macro variable capture that MIR silently accepts), as the
+# module is compiled: rt.h on the minimal rt_tcl.h
 if {[info exists ::env(JT_LINT)] && $::env(JT_LINT)} {
     set ::jt_lint_n 0
     trace add execution ::tjit::CompileModule leave {apply {{cmd code res op} {
@@ -69,7 +65,6 @@ if {[info exists ::env(JT_LINT)] && $::env(JT_LINT)} {
                    -Wno-unused-variable -Wno-unused-label -Wno-unused-but-set-variable
                    -Wno-misleading-indentation -Wno-sign-compare}
         foreach {kind prefix} {
-            full "#include <tcl.h>\n#include \"rt.h\"\n#include \"rt_impl.c\"\n"
             mini "#include \"rt_tcl.h\"\n#define JT_FN extern\n#define JT_MINI_HEADERS\n#include \"rt.h\"\n"
         } {
             set f [file join $::jt_lint_dir m[incr ::jt_lint_n].c]

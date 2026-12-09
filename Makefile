@@ -14,7 +14,7 @@ TCLSH   ?= tclsh9.0
 VERSION := $(shell sed -n 's/^package provide tjit //p' lib/tjit.tcl)
 PKGDIR  ?= $(shell $(TCLSH) tools/pkgdir.tcl $(VERSION))
 FILES    = lib/pkgIndex.tcl lib/tjit.tcl lib/signature.tcl lib/frontend.tcl \
-           lib/analyze.tcl lib/codegen.tcl lib/ffi.tcl lib/rt.h lib/rt_impl.c lib/rt_tcl.h
+           lib/analyze.tcl lib/codegen.tcl lib/ffi.tcl lib/rt.h lib/rt_tcl.h
 
 all:
 	$(MAKE) -C native TCLSH="$(TCLSH)"

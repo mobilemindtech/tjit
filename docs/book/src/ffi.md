@@ -88,6 +88,7 @@ types refuse negative values.
 | `nullok` | (pointer.TAG) `NULL` is accepted |
 | `byval` | (struct.NAME) the struct is passed by value |
 | `retlen` | (`bytes[LEN]:out`) the buffer comes back cut to the function's integer result, as `recv` and `read` report what they wrote (negative: empty) |
+| `into` | (`bytes[LEN]`, `T[LEN]` of numbers) the caller passes the name of a variable holding a [typed vector](vectors.md); the function writes into its memory (see [Offsets](#offsets-and-writing-into-vectors)) |
 
 Numbers, pointers, arrays, buffers and structs can be outputs. In a
 `tjit::proc` the variable name must be a literal local variable.
@@ -273,7 +274,42 @@ set k [snprintf b 64 "%s=%d" string x int 7]     ;# b: "x=7" and zeros
 In a `tjit::proc` the types must be literal words; from Tcl, a command is
 compiled per combination of types.
 
+### Offsets and writing into vectors
+
+A parameter `name:offset.P` is not passed to C: it is an integer added to
+the address of parameter `P`, in bytes for `bytes` and in elements for
+`T[]`. `P` is a `bytes` input, an input array of numbers, or an `into`
+parameter. The offset, plus `P`'s length when it has one, is checked
+against the size of the value: past the end is an error (`TJIT VEC RANGE`)
+instead of a read or write out of bounds. An input `bytes[LEN]` is a
+`bytes` input that must hold at least `LEN` bytes.
+
+With `into`, the C function writes into the vector of a variable rather
+than a new value. The vector is changed in place when the variable holds
+the only reference to it; when another variable shares it, the variable
+gets a changed copy, as with `vec set`. For `bytes[LEN]:into` the vector
+can be of any element type (the offset and `LEN` are in bytes); for
+`T[LEN]:into` it must be a vector of `T`.
+
+```tcl
+namespace import ::tjit::data::vec
+tjit::cfunc c memcpy {dst:int32[2]:into doff:offset.dst src:int32[] soff:offset.src n:size_t} pointer
+set d [vec new int32 4]
+memcpy d 1 [vec from int32 {7 8 9}] 1 8    ;# d is {0 8 9 0}
+```
+
+In a `tjit::proc` the variable must be a literal local name, as for `out`.
+A vector kept in a global or an array element is shared with the local
+that holds it during the call, so the first write copies it. Move it into
+the local for the duration (`set b $::buf; set ::buf {}`, then put it
+back) to keep it from being copied.
+
 ### Sockets and file descriptors
+
+For sockets, [`::tjit::net`](net.md) does this without declarations:
+`recv`, `send`, `sendall` and `sendfile` on a channel, with POSIX errors,
+offsets and range checks. The declarations below are for other functions,
+or for control over every detail.
 
 `tjit::chanfd channel ?read|write?` gives the operating system handle of a
 Tcl channel (a file descriptor; a `SOCKET` or `HANDLE` on Windows), so
@@ -303,6 +339,31 @@ sendfile $fd [tjit::chanfd $file] NULL $size
 Receiving 655 MB in 32 KB blocks over a local socket from a `tjit::proc`:
 0.36 s with `send`/`recv` (1.8 GB/s), 1.65 s with `puts`/`read` on the Tcl
 channels.
+
+To reuse one buffer instead of getting a new byte array for every call,
+send from and receive into a typed vector, at an offset:
+
+```tcl
+namespace import ::tjit::data::vec
+tjit::cfunc c send {fd:int buf:bytes[n] off:offset.buf n:size_t flags:int} int64
+tjit::cfunc c recv {fd:int buf:bytes[n]:into off:offset.buf n:size_t flags:int} int64
+
+tjit::proc readRequest {fd} {
+    set buf [vec new byte 65536]
+    set used 0
+    while {$used < 65536} {
+        set k [recv $fd buf $used [expr {65536 - $used}] 0]
+        if {$k <= 0} break
+        incr used $k
+        # ... stop at the end of the request
+    }
+    list $buf $used
+}
+send $fd $buf 0 $used 0
+```
+
+`recv` writes the bytes into `buf` from offset `used` on, without a copy,
+and returns how many it wrote; `vec get $buf $i` reads them as numbers.
 
 ## Speed
 
@@ -341,4 +402,4 @@ as `fold` above, a direct callback costs about 16 ns.
 - Bit fields: little-endian targets only (x86-64, arm64).
 - A `string` result is copied; who frees the C string is up to the
   library's rules (most return strings they own).
-- The `mir` backend only (`tjit::configure -backend mir`).
+- Needs libjtmir (built with `make`).

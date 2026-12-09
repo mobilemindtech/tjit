@@ -9,7 +9,7 @@ set ::lib [file normalize [file join $::jt_here .. lib]]
 proc child {script} {
     set f [file join [file dirname $::cdir] child.tcl]
     set h [open $f w]
-    puts $h [list set auto_path [linsert $::auto_path 0 $::jt_jitc $::lib]]
+    puts $h [list set auto_path [linsert $::auto_path 0 $::lib]]
     puts $h {package require tjit}
     puts $h $script
     puts $h {puts [dict get [tjit::cache info] hits]/[dict get [tjit::cache info] misses]}

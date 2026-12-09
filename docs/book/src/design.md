@@ -123,8 +123,8 @@ gotos for control flow.
 - **You can check it**: the test suite compiles every generated module with
   `gcc -Wall` (`JT_LINT=1`), which catches type mistakes the JIT compiler
   would accept silently.
-- **It doesn't tie the project to a backend**: the same C runs on the
-  jitc package and on libjtmir, and could run through any C compiler.
+- **It doesn't tie the project to a backend**: the C could run through
+  any C compiler; today it goes through libjtmir.
 
 Scalar variables matter: MIR keeps scalars in registers but not array
 elements, so a stack modeled as an array would be several times slower.
@@ -145,8 +145,9 @@ third-party package that wraps a C compiler and MIR. Measured on the same
 generated C, the dedicated backend compiles more than twice as fast, uses
 half the memory over many recompilations, and generates code that is as
 fast or faster. It also leaves the project with one dependency, upstream
-MIR at a pinned commit, instead of a package and two forks. jitc remains
-available as an optional backend.
+MIR at a pinned commit, instead of a package and two forks. jitc was kept
+as an optional backend for a while, then removed: libjtmir is the only
+backend.
 
 Several details keep compilation fast:
 
