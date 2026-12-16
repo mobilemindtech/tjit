@@ -33,7 +33,20 @@
   keep-alive, pipelining, chunked request bodies, `Expect: 100-continue`,
   non-blocking answers, idle/request/send timeouts, SO_REUSEPORT listeners
   per thread; the receive buffer and parse offsets in vecs, reused per
-  connection.
+  connection. Hardened and completed: a strict parse against request
+  smuggling (token header names, no whitespace before the colon, no
+  control characters or bare CR/LF, strict chunk lines and trailers, 505
+  for other versions, one Host in HTTP/1.1, no Transfer-Encoding in
+  HTTP/1.0), checked application headers, lingering close, connection
+  limits overall and per address (503), minimum send/receive rates,
+  bounded pipelining per event; HEAD, 204/304 without a body, Date,
+  `Connection` tokens, 417, 501 for CONNECT/TRACE/unknown methods,
+  OPTIONS; large bodies to a temporary file, streamed (chunked) answers,
+  static files with Range and conditional requests, gzip, routes with 404,
+  405 and Allow, request helpers (params, cookies, multipart), websockets,
+  access log, graceful shutdown; options `-root`, `-app`, `-log`,
+  `-maxconn`, `-maxperip`, `-maxbody`, `-console`, `-grace`. Test suite
+  `httpd`; backlog in `examples/httpd-backlog.md`.
 - **FFI commands in `::tjit::ffi`**: `tjit::clib`, `cfunc`, `cstruct`,
   `cunion`, `ccallback` and `pointer` are now `tjit::ffi::lib`, `func`,
   `struct`, `union`, `callback` and `pointer` (exported, for

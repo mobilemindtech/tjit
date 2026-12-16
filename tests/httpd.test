@@ -1,0 +1,421 @@
+# httpd.test -- examples/httpd.tcl over real sockets: parsing (request
+# smuggling), answers, limits, features.  Starts the server as a process.
+package require tcltest
+namespace import ::tcltest::*
+
+set here [file dirname [file normalize [info script]]]
+set httpd [file join $here .. examples httpd.tcl]
+set tclsh [info nameofexecutable]
+testConstraint httpd [expr {$::tcl_platform(platform) eq "unix"
+    && [file exists [file join $here .. lib libjtmir.so]]}]
+testConstraint sha1 [expr {![catch {package require sha1}]}]
+
+# ---- the servers: one with test routes, one with small limits
+set tmp [file join [temporaryDirectory] httpd-test-[pid]]
+file delete -force $tmp
+file mkdir $tmp/www/sub $tmp/outside
+set f [open $tmp/www/index.html w]; puts -nonewline $f "<h1>index</h1>\n"; close $f
+set f [open $tmp/www/sub/index.html w]; puts -nonewline $f "sub\n"; close $f
+set f [open $tmp/www/data.txt w]; puts -nonewline $f "0123456789abcdefghij"; close $f
+set f [open $tmp/www/.secret w]; puts -nonewline $f "secret"; close $f
+set f [open $tmp/outside/x.txt w]; puts -nonewline $f "outside"; close $f
+file link -symbolic $tmp/www/out $tmp/outside
+set f [open $tmp/app.tcl w]
+puts $f {
+    route GET /bad {apply {{body} { list 200 [list x-bad "a\r\nx-injected: 1"] ok }}}
+    route GET /badstatus {apply {{body} { list abc {} x }}}
+    route GET /error {apply {{body} { error boom }}}
+    route GET /big {apply {{body} { list 200 {content-type text/plain} [string repeat abcdefghij 500] }}}
+    route GET /tagged {apply {{body} { list 200 {etag {"v1"} content-type text/plain} "tagged\n" }}}
+    route GET /nobody {apply {{body} { list 204 {} "ignored" }}}
+    route POST /size {apply {{body} { list 200 {} "[string length [::httpd::body]] [expr {[::httpd::bodyfile] ne ""}]" }}}
+    route POST /upload {apply {{body} {
+        set out ""
+        foreach p [::httpd::multipart] { append out "[dict get $p name]=[dict get $p filename]:[dict get $p data];" }
+        list 200 {} $out
+    }}}
+    route GET /cookies {apply {{body} { list 200 {} "[::httpd::cookie a]|[::httpd::cookie b]|[::httpd::param x]" }}}
+    route GET /items/:id/* {apply {{body} { list 200 {} "[::httpd::param id] [::httpd::param *] [::httpd::path]" }}}
+}
+close $f
+
+proc freePort {} {
+    set s [socket -server {} -myaddr 127.0.0.1 0]
+    set p [lindex [fconfigure $s -sockname] 2]
+    close $s
+    return $p
+}
+proc startServer {port args} {
+    set pid [exec $::tclsh $::httpd $port 1 {*}$args >& $::tmp/srv-$port.log &]
+    for {set i 0} {$i < 100} {incr i} {
+        if {![catch {socket 127.0.0.1 $port} s]} {
+            # the first call of the compiled procedures costs: not in a test
+            puts -nonewline $s "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+            flush $s; read $s; close $s
+            return $pid
+        }
+        after 100
+    }
+    error "httpd did not start: [read [open $::tmp/srv-$port.log]]"
+}
+set P [freePort]
+set P2 [freePort]
+if {[testConstraint httpd]} {
+    set pids [list [startServer $P -root $tmp/www -app $tmp/app.tcl -log $tmp/access.log] \
+                   [startServer $P2 -maxperip 2 -maxbody 100]]
+}
+
+# send data, return everything received until the server closes or is
+# silent for ms
+proc exchange {data {port ""} {ms 400}} {
+    if {$port eq ""} { set port $::P }
+    set s [socket 127.0.0.1 $port]
+    fconfigure $s -translation binary -buffering none -blocking 0
+    set ::xbuf ""; set ::xdone 0; set ::xms $ms
+    fileevent $s readable [list xread $s]
+    set ::xafter [after $ms {set ::xdone 1}]
+    if {[catch {puts -nonewline $s $data; flush $s} e]} { append ::xbuf "<send: $e>" }
+    vwait ::xdone
+    after cancel $::xafter
+    catch {close $s}
+    return $::xbuf
+}
+proc xread {s} {
+    if {[catch {read $s} d]} { append ::xbuf "<reset>"; set ::xdone 1; return }
+    append ::xbuf $d
+    if {[eof $s]} { set ::xdone 1; return }
+    after cancel $::xafter
+    set ::xafter [after $::xms {set ::xdone 1}]
+}
+# the status codes of the answers in r
+proc codes {r} { lmap {- c} [regexp -all -inline {HTTP/1\.1 (\d{3}) } $r] { set c } }
+# a header of the first answer ("" without it)
+proc hdr {r name} {
+    set head [lindex [split [string map [list "\r\n\r\n" \x01] $r] \x01] 0]
+    foreach line [split $head \n] {
+        if {[string match -nocase "$name:*" $line]} { return [string trim [string range $line [string length $name]+1 end]] }
+    }
+    return ""
+}
+proc bodyOf {r} { string range $r [expr {[string first "\r\n\r\n" $r] + 4}] end }
+proc get {path {extra ""}} { exchange "GET $path HTTP/1.1\r\nHost: t\r\n${extra}Connection: close\r\n\r\n" }
+
+# ---- basics
+
+test httpd-1.1 {GET: 200, Date, nosniff, keep-alive} -constraints httpd -body {
+    set r [exchange "GET / HTTP/1.1\r\nHost: t\r\n\r\n"]
+    list [codes $r] [regexp {^\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT$} [hdr $r date]] \
+        [hdr $r x-content-type-options] [hdr $r connection]
+} -result {200 1 nosniff keep-alive}
+
+test httpd-1.2 {pipelining: 100 requests in one send, answered in order} -constraints httpd -body {
+    set d ""
+    for {set i 0} {$i < 100} {incr i} { append d "GET /hello/n$i HTTP/1.1\r\nHost: t\r\n\r\n" }
+    set r [exchange $d]
+    list [llength [codes $r]] [regexp -all {hello, n(\d+)} $r] \
+        [string equal [lmap {- n} [regexp -all -inline {hello, n(\d+)} $r] {set n}] [lsearch -all [lrepeat 100 x] x]]
+} -result {100 100 1}
+
+test httpd-1.3 {404, route parameters, decoded path, dot segments} -constraints httpd -body {
+    list [codes [get /nowhere]] [bodyOf [get /items/7/a/b%20c]] [bodyOf [get /x/../items/8/./z]]
+} -result {404 {7 a/b c /items/7/a/b c} {8 z /items/8/z}}
+
+# ---- parsing: what a proxy could read otherwise (request smuggling)
+
+test httpd-2.1 {whitespace before the colon of a header: 400} -constraints httpd -body {
+    codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length : 5\r\n\r\nhello"]
+} -result 400
+
+test httpd-2.2 {header names: tokens only; obs-fold: 400} -constraints httpd -body {
+    list [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX(y: 1\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX-A: 1\r\n folded\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\n Host: t\r\n\r\n"]]
+} -result {400 400 400}
+
+test httpd-2.3 {bare LF, bare CR, NUL in a header value: 400} -constraints httpd -body {
+    list [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX-A: a\nb\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX-A: a\rb\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX-A: a\0b\r\n\r\n"]]
+} -result {400 400 400}
+
+test httpd-2.4 {chunked: strict size lines, extensions, trailers} -constraints httpd -body {
+    list [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 junk\r\nhello\r\n0\r\n\r\n"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a\nb\r\nhello\r\n0\r\n\r\n"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nbad trailer\r\n\r\n"]] \
+        [regexp {body: 8 bytes} [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5 ; ext=\"v\"\r\nhello\r\n3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"]]
+} -result {400 400 400 400 1}
+
+test httpd-2.5 {Content-Length with Transfer-Encoding, two lengths, another coding} -constraints httpd -body {
+    list [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"]] \
+        [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: +3\r\n\r\nabc"]]
+} -result {400 400 501 400}
+
+test httpd-2.6 {Transfer-Encoding in HTTP/1.0: 400} -constraints httpd -body {
+    codes [exchange "POST /echo HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]
+} -result 400
+
+test httpd-2.7 {versions: 505, malformed 400; HTTP/1.0 needs no Host} -constraints httpd -body {
+    list [codes [exchange "GET / HTTP/2.0\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1x\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET / http/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET  / HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.0\r\n\r\n"]]
+} -result {505 400 400 400 200}
+
+test httpd-2.8 {Host: required once in HTTP/1.1} -constraints httpd -body {
+    list [codes [exchange "GET / HTTP/1.1\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"]]
+} -result {400 400}
+
+test httpd-2.9 {targets: control characters, *, absolute-form} -constraints httpd -body {
+    list [codes [exchange "GET /a\x7fb HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET /\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET * HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "GET a/b HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [bodyOf [exchange "GET http://example.com/hello/abs?x=1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"]]
+} -result {400 400 400 400 {hello, abs
+}}
+
+test httpd-2.10 {empty lines before a request are ignored} -constraints httpd -body {
+    codes [exchange "\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"]
+} -result 200
+
+test httpd-2.11 {limits: head 431, too many header lines 431} -constraints httpd -body {
+    set many ""
+    for {set i 0} {$i < 70} {incr i} { append many "X-$i: 1\r\n" }
+    list [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\nX-A: [string repeat a 17000]\r\n\r\n"]] \
+        [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\n$many\r\n"]]
+} -result {431 431}
+
+test httpd-2.12 {an error answer arrives whole although the client sends more (lingering close)} -constraints httpd -body {
+    set r [exchange "GET / HTTP/9.9\r\nHost: t\r\n\r\n[string repeat x 200000]" "" 1000]
+    list [codes $r] [string match *<reset>* $r] [string match "*HTTP Version Not Supported\n" $r]
+} -result {505 0 1}
+
+# ---- answers
+
+test httpd-3.1 {the application's headers are checked: CRLF in a value is a 500} -constraints httpd -body {
+    set r [get /bad]
+    list [codes $r] [string match -nocase *x-injected* $r]
+} -result {500 0}
+
+test httpd-3.2 {a bad status, an error: 500, the connection still serves} -constraints httpd -body {
+    set r [exchange "GET /badstatus HTTP/1.1\r\nHost: t\r\n\r\nGET /error HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"]
+    codes $r
+} -result {500 500 200}
+
+test httpd-3.3 {HEAD: the length of GET, no body} -constraints httpd -body {
+    set r [exchange "HEAD /hello/x HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/y HTTP/1.1\r\nHost: t\r\n\r\n"]
+    list [codes $r] [hdr $r content-length] [regexp -all {hello, } $r]
+} -result {{200 200} 9 1}
+
+test httpd-3.4 {204: no body, no Content-Length} -constraints httpd -body {
+    set r [get /nobody]
+    list [codes $r] [hdr $r content-length] [bodyOf $r]
+} -result {204 {} {}}
+
+test httpd-3.5 {Connection is a list of tokens} -constraints httpd -body {
+    list [hdr [exchange "GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive, Close\r\n\r\n"] connection] \
+        [hdr [exchange "GET / HTTP/1.0\r\nConnection: TE, keep-alive\r\n\r\n"] connection] \
+        [hdr [exchange "GET / HTTP/1.0\r\n\r\n"] connection]
+} -result {close keep-alive close}
+
+test httpd-3.6 {Expect: 100-continue gets 100; another expectation 417} -constraints httpd -body {
+    set s [socket 127.0.0.1 $P]
+    fconfigure $s -translation binary -buffering none
+    puts -nonewline $s "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    set first [gets $s]
+    gets $s
+    puts -nonewline $s hello
+    set rest [read $s]
+    close $s
+    list $first [codes $rest] [codes [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nExpect: magic\r\nContent-Length: 0\r\n\r\n"]]
+} -result [list "HTTP/1.1 100 Continue\r" 200 417]
+
+test httpd-3.7 {methods: CONNECT, TRACE, unknown 501; 405 with Allow; OPTIONS} -constraints httpd -body {
+    set r [exchange "DELETE / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"]
+    set o [exchange "OPTIONS /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"]
+    set star [exchange "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"]
+    list [codes [exchange "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n"]] \
+        [codes [exchange "TRACE / HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes [exchange "BREW / HTTP/1.1\r\nHost: t\r\n\r\n"]] \
+        [codes $r] [hdr $r allow] [codes $o] [hdr $o allow] [codes $star] [string match *POST* [hdr $star allow]]
+} -result {501 501 501 405 {GET, HEAD, OPTIONS} 204 {OPTIONS, POST} 204 1}
+
+test httpd-3.8 {ETag: If-None-Match gives 304, no body, no length} -constraints httpd -body {
+    set r [get /tagged "If-None-Match: \"x\", W/\"v1\"\r\n"]
+    list [codes $r] [hdr $r etag] [hdr $r content-length] [bodyOf $r] [codes [get /tagged "If-None-Match: \"v2\"\r\n"]]
+} -result {304 {"v1"} {} {} 200}
+
+test httpd-3.9 {gzip when accepted, Vary; not with q=0} -constraints httpd -body {
+    set r [get /big "Accept-Encoding: deflate, gzip;q=0.5\r\n"]
+    set n [get /big "Accept-Encoding: gzip;q=0\r\n"]
+    list [codes $r] [hdr $r content-encoding] [hdr $r vary] [string length [zlib gunzip [bodyOf $r]]] \
+        [hdr $n content-encoding] [string length [bodyOf $n]]
+} -result {200 gzip accept-encoding 5000 {} 5000}
+
+test httpd-3.10 {a streamed answer: chunked in HTTP/1.1, until close in HTTP/1.0} -constraints httpd -body {
+    set r [get /count/3]
+    set r0 [exchange "GET /count/2 HTTP/1.0\r\n\r\n"]
+    list [hdr $r transfer-encoding] [bodyOf $r] [hdr $r0 transfer-encoding] [hdr $r0 connection] [bodyOf $r0]
+} -result [list chunked "7\r\nline 1\n\r\n7\r\nline 2\n\r\n7\r\nline 3\n\r\n0\r\n\r\n" {} close "line 1\nline 2\n"]
+
+# ---- request bodies
+
+test httpd-4.1 {a body larger than the buffer goes to a file: Content-Length and chunked} -constraints httpd -body {
+    set big [string repeat x 100000]
+    set c ""
+    foreach piece [list [string range $big 0 59999] [string range $big 60000 end]] {
+        append c [format %x [string length $piece]] "\r\n" $piece "\r\n"
+    }
+    append c "0\r\n\r\n"
+    list [bodyOf [exchange "POST /size HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n$big" "" 1000]] \
+        [bodyOf [exchange "POST /size HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n$c" "" 1000]] \
+        [bodyOf [exchange "POST /size HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"]]
+} -result {{100000 1} {100000 1} {5 0}}
+
+test httpd-4.2 {a body beyond -maxbody: 413} -constraints httpd -body {
+    list [codes [exchange "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 999999999999\r\n\r\n"]] \
+        [codes [exchange "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 20000\r\n\r\n[string repeat x 20000]" $P2]]
+} -result {413 413}
+
+test httpd-4.3 {a large body after a pipelined request} -constraints httpd -body {
+    set big [string repeat y 30000]
+    set r [exchange "GET / HTTP/1.1\r\nHost: t\r\n\r\nPOST /size HTTP/1.1\r\nHost: t\r\nContent-Length: 30000\r\n\r\n${big}GET /hello/after HTTP/1.1\r\nHost: t\r\n\r\n" "" 1000]
+    list [codes $r] [regexp {30000 1} $r] [regexp {hello, after} $r]
+} -result {{200 200 200} 1 1}
+
+test httpd-4.4 {multipart/form-data, form fields, cookies} -constraints httpd -body {
+    set b "--XyZ\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nv1\r\n--XyZ\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile\r\ndata\r\n--XyZ--\r\n"
+    set r [exchange "POST /upload HTTP/1.1\r\nHost: t\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: [string length $b]\r\nConnection: close\r\n\r\n$b"]
+    set c [get "/cookies?x=%C3%A9+1" "Cookie: a=1; b=\"two\"\r\n"]
+    set f [exchange "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nConnection: close\r\n\r\nk=v&w=%41"]
+    list [bodyOf $r] [encoding convertfrom utf-8 [bodyOf $c]] [regexp {params: k v w A} $f] [hdr $f set-cookie]
+} -result [list "f=:v1;up=a.txt:file\r\ndata;" "1|two|\u00e9 1" 1 {visits=1; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600}]
+
+# ---- files
+
+test httpd-5.1 {static files: index.html, a file, ETag, Last-Modified, MIME} -constraints httpd -body {
+    set r [get /static/data.txt]
+    set i [get /static/]
+    list [codes $r] [bodyOf $r] [hdr $r content-type] [regexp {^"[0-9a-f]+-14"$} [hdr $r etag]] \
+        [expr {[hdr $r last-modified] ne ""}] [hdr $r accept-ranges] [bodyOf $i] [hdr $i content-type]
+} -result [list 200 0123456789abcdefghij {text/plain; charset=utf-8} 1 1 bytes "<h1>index</h1>\n" {text/html; charset=utf-8}]
+
+test httpd-5.2 {static files: dotfiles, .., symbolic links out, directories without /} -constraints httpd -body {
+    set d [get /static/sub]
+    list [codes [get /static/.secret]] [codes [get /static/%2e%2e/app.tcl]] [codes [get /static/..%2fapp.tcl]] \
+        [codes [get /static/../app.tcl]] [codes [get /static/out/x.txt]] [codes $d] [hdr $d location] \
+        [bodyOf [get /static/sub/]]
+} -result {404 404 404 404 404 301 /static/sub/ {sub
+}}
+
+test httpd-5.3 {conditional: If-None-Match and If-Modified-Since give 304} -constraints httpd -body {
+    set r [get /static/data.txt]
+    set etag [hdr $r etag]
+    set lm [hdr $r last-modified]
+    list [codes [get /static/data.txt "If-None-Match: $etag\r\n"]] \
+        [codes [get /static/data.txt "If-Modified-Since: $lm\r\n"]] \
+        [codes [get /static/data.txt "If-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n"]]
+} -result {304 304 200}
+
+test httpd-5.4 {Range: 206, suffix, open end, 416, If-Range, several ranges} -constraints httpd -body {
+    set r [get /static/data.txt "Range: bytes=2-5\r\n"]
+    set etag [hdr [get /static/data.txt] etag]
+    list [codes $r] [hdr $r content-range] [bodyOf $r] \
+        [bodyOf [get /static/data.txt "Range: bytes=-3\r\n"]] \
+        [bodyOf [get /static/data.txt "Range: bytes=17-\r\n"]] \
+        [codes [get /static/data.txt "Range: bytes=50-\r\n"]] \
+        [bodyOf [get /static/data.txt "Range: bytes=0-1\r\nIf-Range: $etag\r\n"]] \
+        [codes [get /static/data.txt "Range: bytes=0-1\r\nIf-Range: \"old\"\r\n"]] \
+        [codes [get /static/data.txt "Range: bytes=0-1,4-5\r\n"]]
+} -result {206 {bytes 2-5/20} 2345 hij hij 416 01 200 200}
+
+test httpd-5.5 {a large file in pieces} -constraints httpd -body {
+    set f [open $tmp/www/large.bin wb]
+    for {set i 0} {$i < 50000} {incr i} { puts -nonewline $f [format %010d $i] }
+    close $f
+    set r [exchange "GET /static/large.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n" "" 1000]
+    set b [bodyOf $r]
+    list [hdr $r content-length] [string length $b] [string range $b end-9 end]
+} -result {500000 500000 0000049999}
+
+# ---- limits
+
+test httpd-6.1 {connections from one address past -maxperip: 503} -constraints httpd -body {
+    set a [socket 127.0.0.1 $P2]
+    set b [socket 127.0.0.1 $P2]
+    after 200
+    set r [exchange "GET / HTTP/1.1\r\nHost: t\r\n\r\n" $P2]
+    close $a; close $b
+    after 200
+    list [codes $r] [hdr $r retry-after] [codes [exchange "GET / HTTP/1.1\r\nHost: t\r\n\r\n" $P2]]
+} -result {503 5 200}
+
+# ---- websockets
+
+proc wsFrame {op data} {
+    set mask [binary format c4 {1 2 3 4}]
+    set n [string length $data]
+    set h [expr {$n < 126 ? [binary format cc [expr {0x80 | $op}] [expr {0x80 | $n}]]
+                          : [binary format ccS [expr {0x80 | $op}] [expr {0x80 | 126}] $n]}]
+    set m ""
+    binary scan $data cu* bytes
+    set i 0
+    foreach b $bytes { append m [binary format c [expr {$b ^ ($i % 4 + 1)}]]; incr i }
+    return $h$mask$m
+}
+
+test httpd-7.1 {websocket: handshake, echo (fragmented too), ping, close} -constraints {httpd sha1} -body {
+    set key [binary encode base64 0123456789abcdef]
+    set hs "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n"
+    set frames [wsFrame 1 hello]
+    append frames [binary format cc 0x01 [expr {0x80 | 3}]][binary format c4 {0 0 0 0}]abc
+    append frames [binary format cc 0x80 [expr {0x80 | 3}]][binary format c4 {0 0 0 0}]def
+    append frames [wsFrame 9 p] [wsFrame 8 [binary format S 1000]]
+    set r [exchange $hs$frames]
+    set want [binary encode base64 [sha1::sha1 -bin "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"]]
+    set rest [bodyOf $r]
+    list [codes $r] [expr {[hdr $r sec-websocket-accept] eq $want}] \
+        [string equal $rest "\x81\x05hello\x81\x06abcdef\x8a\x01p\x88\x02\x03\xe8"]
+} -result {101 1 1}
+
+test httpd-7.2 {websocket: an unmasked frame closes with 1002; no Upgrade: 426} -constraints {httpd sha1} -body {
+    set key [binary encode base64 0123456789abcdef]
+    set hs "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n\r\n"
+    set r [exchange "$hs\x81\x02hi"]
+    list [string equal [bodyOf $r] "\x88\x02\x03\xea"] [codes [get /ws]]
+} -result {1 426}
+
+# ---- the log, shutdown
+
+test httpd-8.1 {access log: combined format} -constraints httpd -body {
+    get /hello/logged "User-Agent: t\"ua\r\n"
+    after 200
+    set f [open $tmp/access.log]; set log [read $f]; close $f
+    regexp -line {^127\.0\.0\.1 - - \[\d\d/\w{3}/\d{4}:\d\d:\d\d:\d\d \+0000\] "GET /hello/logged HTTP/1\.1" 200 14 "-" "t\\"ua"$} $log
+} -result 1
+
+test httpd-8.2 {-console 1: quit stops the server after the answers under way} -constraints httpd -body {
+    set p [freePort]
+    set ch [open |[list $tclsh $httpd $p 1 -console 1 2>@1] r+]
+    fconfigure $ch -buffering line
+    set first [gets $ch]
+    for {set i 0} {$i < 100 && [catch {socket 127.0.0.1 $p} s]} {incr i} { after 100 }
+    close $s
+    set keep [socket 127.0.0.1 $p]
+    puts $ch quit
+    set rest [read $ch]
+    close $ch
+    close $keep
+    list [string match "httpd: http://*" $first] $rest [catch {socket 127.0.0.1 $p}]
+} -result [list 1 "httpd: stopping\nhttpd: stopped\n" 1]
+
+if {[testConstraint httpd]} {
+    foreach pid $pids { catch {exec kill $pid} }
+}
+file delete -force $tmp
+cleanupTests
