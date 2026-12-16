@@ -140,6 +140,11 @@ Every test runs compiled and interpreted and compares the results.
 - An MSVC build on Windows (MinGW-w64 works), and DWARF for gdb.
 - Compiled regular expressions: csv and json spend their time in Tcl's regex
   engine.
+- Tiered compilation: the first call of a large compiled procedure generates
+  its machine code (MIR's lazy generation), ~0.4 s for the HTTP example's
+  first request. Plan: cold paths in separate functions, tier-up by call
+  counters, compilation in a background thread, then profile-guided
+  speculation (docs/design.md §59).
 
 ## Documents
 

@@ -359,6 +359,9 @@ inline):
    Tcl (com `tjit::report`), módulos e invalidação (inclusive a
    consequência de trocar um `tjit::proc` por `proc`, §16), diferenças em
    relação ao Tcl, mensagens de erro e como corrigi-las, e benchmarks.
+8. **Compilação em camadas** (§59): caminhos frios em funções
+   separadas, subida de camada por contador, compilação em segundo plano
+   e, por último, especulação guiada por perfil.
 
 ## 13. Questões em aberto
 
@@ -2562,3 +2565,72 @@ Resultado com 1 thread (núcleo fixo, 128 conexões): ~20k → ~22,8k req/s,
 (~4), `respond` (~3) e a aplicação com cabeçalhos (~3,5). O kernel
 (`send` no loopback, que já faz a recepção do cliente) e o notificador do
 Tcl (`fstat` + `epoll_ctl` a cada evento, ~7% das amostras) ficam iguais.
+
+## 59. Plano futuro: a latência da primeira chamada e a compilação em camadas
+
+**Achado (2026-12-15).** O primeiro pedido de cada thread do
+`examples/httpd.tcl` leva ~0,4 s (0,17 s antes do endurecimento do §58),
+mesmo com `tjit::compile` na partida. A causa é a geração preguiçosa do
+MIR: `jtmir::compile` usa `-lazy 1` por padrão fora do Windows
+(`native/jtmir.c`, `CompileCmd`), e `CompileModule` nunca passa
+`-lazy 0`. `tjit::compile` só leva o módulo até o MIR; o código de
+máquina de cada função C é gerado na sua primeira chamada (thunk de
+`LazySized`). Isso contraria a promessa do `tjit::compile` ("pagar a
+compilação na partida").
+
+Medidas (1 thread, sem cache):
+
+| | `tjit::compile` | 1º pedido | 2º pedido |
+|---|---:|---:|---:|
+| preguiçoso (hoje) | 116 ms | 394 ms | 1,6 ms |
+| `-lazy 0` | 1052 ms | 2,7 ms | 0,8 ms |
+
+O primeiro GET gera 16 das 81 funções do módulo, 264 KB de código; o
+peso está em funções enormes (`Build` 84 KB, `readable` 75 KB; ~2,3 mil
+linhas de C para ~200 de Tcl). O nível de otimização pouco muda: `-O1`
+0,38 s, `-O0` 0,19 s (com vazão um pouco menor). O custo acompanha o
+**tamanho** do código, inclusive o dos ramos que nunca rodam; gerar tudo
+na partida custa mais no total (~1 s), por gerar também o que o caminho
+quente não usa (websocket, spool, chunked).
+
+**Plano, em ordem:**
+
+1. **Separar os caminhos frios.** O codegen leva os blocos frios (ramos
+   de erro, `error`/`return -code`, call-outs raros, casos raros de
+   `switch`) para funções C separadas. Com a geração preguiçosa, uma
+   função fria nunca chamada nunca é gerada: o caminho quente fica
+   pequeno e a primeira chamada barata. Frio por heurística estática no
+   início; por contadores depois (item 2). Não muda semântica.
+2. **Camadas por contador.** Camada 0 é o proc Tcl interpretado (já
+   existe: é o que `-onfail interp` instala). O stub conta chamadas e
+   iterações de laço; passado um limite, compila (camada 1: MIR `-O1`,
+   frios separados); o que continua quente pode ser recompilado em
+   `-O2` (camada 2). Custo: o proc roda mais devagar enquanto
+   interpretado, e o contador custa um incremento por chamada.
+3. **Compilação em segundo plano.** Sem ela, o item 2 só muda o pico de
+   lugar (para a chamada em que o contador estoura). Uma thread
+   compiladora gera o código enquanto a thread da aplicação segue
+   interpretando, e a troca é feita quando fica pronto. O código de
+   máquina é só memória, mas o `jtmir` hoje é por thread (`ThreadState`,
+   contexto MIR) e a troca do comando (`jtmir::bind`) é feita na própria
+   thread: as duas coisas precisam mudar.
+4. **Especulação guiada por perfil** (o JIT "de verdade"). A camada
+   interpretada registra tipos e ramos observados; a otimizada
+   especializa com guardas, e uma guarda que falha volta ao interpretador
+   no meio do proc (desotimização, reconstruindo os locais). Hoje o tjit
+   não especula (tipos inferidos estaticamente, sempre corretos), então
+   não precisa de desotimização; acrescentá-la é a maior parte do
+   trabalho de um JIT como o V8 ou o LuaJIT. Variante: JIT por traces
+   (estilo LuaJIT), forte em laços numéricos. Só vale se aparecerem
+   cargas em que a inferência estática deixa desempenho na mesa.
+
+**Restrição do desenho atual.** A unidade de compilação é o módulo (os
+procs de um módulo se chamam direto em C). Subir de camada por proc
+obriga um proc compilado a chamar um vizinho ainda interpretado pelo
+comando Tcl (mais lento, mas correto); quando o vizinho sobe, quem o
+chama é religado ou recompilado, como o `Invalidate` já faz.
+
+**Paliativos imediatos**, independentes do plano: `tjit::compile`
+explícito gerar tudo na hora (com `-lazy` para o comportamento atual),
+mantendo preguiçosa a compilação disparada pela primeira chamada; e, no
+exemplo, dividir `Build` e `readable` em procs menores.
