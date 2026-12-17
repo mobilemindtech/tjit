@@ -54,6 +54,9 @@ interpreted.
 `::tjit::data::vec` holds numbers in a C array (int8 to int64, float,
 double) as a Tcl value: no object per element, `get`/`set`/`push` inline in
 compiled code, and C functions get its memory without a copy.
+`::tjit::data::record Point {x:double y:double}` defines a dict with typed
+fields: on a parameter `p:Point`, `dict get $p x` and `dict set p x ...` are
+a load and a store.
 
 As a coverage test, 98% of tcllib's procedures (3534 of 3611) compile
 without type annotations, and none triggers a compiler error. See

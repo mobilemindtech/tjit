@@ -40,13 +40,14 @@ namespace eval ::tjit {
   variable cacheStats {hits 0 misses 0}
 }
 
-foreach f {signature frontend analyze codegen ffi} {
+foreach f {signature frontend analyze codegen ffi record} {
   source [file join $::tjit::dir $f.tcl]
 }
 
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 # typed vectors (§53): ::tjit::data::vec, a command of libjtmir
-namespace eval ::tjit::data { namespace export vec }
+# and records (§60): ::tjit::data::record (lib/record.tcl)
+namespace eval ::tjit::data { namespace export vec record }
 # sockets (§55): ::tjit::net::recv/send/sendall/sendfile, commands of libjtmir
 namespace eval ::tjit::net { namespace export recv send sendall sendfile sendtimeout fd }
 # C functions of other libraries (§44-46): ::tjit::ffi::lib, func, struct...
@@ -180,6 +181,7 @@ proc ::tjit::Qualify {ns name} {
 
 proc ::tjit::Define {callerNs name arglist args} {
   variable registry; variable modules; variable config; variable available
+  set sig::curNs $callerNs     ;# where the names of record types are looked up
   set sig [sig::parse $name $arglist {*}$args]
   set fq [Qualify $callerNs $name]
   set ns [namespace qualifiers $fq]
@@ -661,8 +663,8 @@ proc ::tjit::CacheKey {module procs} {
   dict for {fq P} $procs {
     lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
   }
-  list tjit-cache 2 [Fingerprint] [info patchlevel] \
-        [dict get $config -opt] $module $ps [ffi::Signature] \
+  list tjit-cache 3 [Fingerprint] [info patchlevel] \
+        [dict get $config -opt] $module $ps [ffi::Signature] $rec::records \
         [expr {[dict get $config -outline] ? $codegen::outline : 0}] [dict get $config -profile]
 }
 proc ::tjit::CacheName {key} {
@@ -777,6 +779,8 @@ proc ::tjit::Dump {what fq} {
             set P [dict get $modules $m procs_ir $fq]
             set vars {}
             dict for {v t} [dict get $info localT] {
+                set r [dict getdef $info recT $v ""]
+                if {[string match ::* $r]} { set t $r }
                 lappend vars [dict get [lindex [dict get $P bc vars] $v] name] $t
             }
             return [dict create return [dict get $info ret] variables $vars]

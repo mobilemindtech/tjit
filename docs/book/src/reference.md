@@ -230,6 +230,18 @@ A C array of numbers of one element type (`int8` to `int64`, `uint8` to
 compile inline. See [Typed vectors](vectors.md). Comes with the `mir`
 backend's library.
 
+## tjit::data::record
+
+```
+tjit::data::record NAME {field:type | {field:type default} ...}
+NAME new ?field value ...? | NAME from DICT | NAME fields | NAME is VALUE
+```
+
+Defines a dict with fixed, typed fields, kept in a C array, and the type
+`NAME` for `tjit::proc` signatures. `dict get`, `dict set` and the other
+`dict` commands on values known to be records compile to direct accesses.
+See [Typed records](records.md).
+
 ## tjit::net
 
 ```

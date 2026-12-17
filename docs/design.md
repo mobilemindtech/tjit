@@ -2740,3 +2740,64 @@ volta num `Tcl_Obj` novo. `bench/numeric.tcl` (tudo tipado) e
 `bench/json.tcl` (strings) não convertem nada: ali especular não daria
 nada.
 
+
+## 60. Records tipados: `::tjit::data::record`
+
+`record Point {x:double y:double}` define um dict de campos fixos e
+tipados, guardado num array C, e o tipo `Point` para assinaturas. Motivação:
+`dict get $p x` numa `tjit::proc` é um call-out (`jt_escape` para
+`::tcl::dict::get`) mais a conversão do objeto para número, ~125 ns; e a
+medida do §59 mostra que os valores convertidos são quase sempre do mesmo
+tipo. O código continua sendo o `dict` de sempre: o mesmo corpo roda num
+proc comum.
+
+- **Representação**: `Tcl_ObjType` "tjit.record" (`rt_impl.c`), `ptr1` →
+  `JtRec {def, f[]}`, um slot de 8 bytes por campo: inteiro (`int`,
+  `bool`), double ou `Tcl_Obj *` (`string`, `list`, `dict`, `obj` e record
+  aninhado). Sem `setFromAny`: a conversão precisa da definição
+  (`jt_rec_of(interp, o, def)`). A string é o dict dos campos na ordem
+  declarada; um dict convertido mantém a string como escrita. Não há como
+  o `dict` do Tcl ler o array direto (o dict não tem tipo abstrato, como a
+  lista tem no `vec`): no código interpretado o record vira dict pela
+  string, e o próximo acesso compilado converte de volta.
+- **Definições** (`JtRecDef`): uma por assinatura (nome, campos, tipos,
+  defaults, recursiva nos aninhados) no processo, sob mutex, nunca
+  liberadas; a identidade é o endereço. Os módulos guardam a assinatura e
+  resolvem em `jt_init` (`jt_rd[]`), o que vale para o MIR vindo do cache e
+  para qualquer thread. O registro Tcl (`rec::records`) entra na chave do
+  cache, como as declarações da FFI. Redefinir com outros campos refaz os
+  records que contêm o redefinido e invalida os módulos que usam records.
+- **Análise**: o atributo `rec` de um valor (parâmetro ou resultado
+  declarado, `new`, `from`, campo record) e, por variável, o record de
+  *todos* os valores que ela recebe, ou `*` (`curRec`, guardado entre as
+  rodadas em `recTs`, como `localT`). Todo `SetVar` sem record dá `*`:
+  espelhamento, `foreach`, by-ref, `dict with`. Assim `dict get $p x` tem
+  tipo estático `double`. Um uso errado (campo inexistente, `dict unset`)
+  fica em `recErrs` e só é erro no fim: numa rodada intermediária a
+  variável ainda pode virar `*`.
+- **Codegen** (`RecC`, `RecNewC`): `JT_REC(o, d)` compara tipo e definição
+  e carrega o campo; `JT_REC_W` exige também `refCount == 1` e nenhuma
+  string, senão `jt_rec_own` copia. A verificação é sempre feita em tempo
+  de execução, porque qualquer comando do Tcl pode ter mudado a
+  representação; se mudou, `jt_rec_of` converte de novo, e a análise
+  garante que o conteúdo ainda é do record. Caminhos aninhados repetem isso
+  por nível (cópia na escrita em cada um). Chave computada, `dict
+  append`/`lappend` e caminho que entra num campo `dict` são uma chamada
+  (`jt_rec_getk`, `jt_rec_opv`). O parâmetro é convertido no prólogo da
+  função tipada, como `bytes`: vale para o Tcl, chamadas diretas, defaults,
+  `tailcall` e callbacks.
+- **Divergências do dict**, documentadas em `records.md`: campos tipados e
+  fixos, e a ordem da string depois de uma mudança.
+
+Uma armadilha: na primeira versão `curRec` não era guardado entre as
+rodadas. O resultado era o mesmo, mas toda rodada "mudava" e o ponto fixo
+ia até o limite de 50: 2111 rodadas no `httpd.tcl` (41 s) em vez de 76
+(1,5 s). Nenhum teste de resultado pega isso; o `record-6.3` conta as
+rodadas.
+
+Medidas (`tjit::proc`, por iteração): ler e somar dois campos 6 ns (dict
+compilado 255, Tcl 237); ler e escrever dois campos 8 ns (500, 430); criar
+83 ns (264, 593). Criar ainda são duas alocações (`Tcl_Obj` e `JtRec`);
+evitá-las quando o record não sai da função (análise de escape) fica para
+depois, assim como campos de largura menor e a passagem de um record como
+struct para a FFI.

@@ -23,6 +23,8 @@ namespace eval ::tjit::sig {
     # value types accepted in signatures; "void" only as return type
     variable types {int double bool char string bytes list dict obj}
     variable retOnly {void}
+    # the namespace where names of record types (§60) are resolved (Define)
+    variable curNs ::
 }
 
 proc ::tjit::sig::Fail {msg} {
@@ -32,7 +34,13 @@ proc ::tjit::sig::Fail {msg} {
 proc ::tjit::sig::CheckType {t what {allowVoid 0}} {
     variable types; variable retOnly
     if {$t in $types || ($allowVoid && $t in $retOnly)} {return $t}
-    Fail "unknown type \"$t\" for $what (expected one of: [join [expr {$allowVoid ? [concat $types $retOnly] : $types}] {, }])"
+    # a record (tjit::data::record): its full name
+    variable curNs
+    if {[llength [info commands ::tjit::rec::Resolve]]} {
+        set r [::tjit::rec::Resolve $t $curNs]
+        if {$r ne ""} { return $r }
+    }
+    Fail "unknown type \"$t\" for $what (expected one of: [join [expr {$allowVoid ? [concat $types $retOnly] : $types}] {, }], or a tjit::data::record)"
 }
 
 # Does literal value $v fit type $t?  (Used for default values.)
@@ -44,7 +52,7 @@ proc ::tjit::sig::Fits {t v} {
         char   {expr {[string length $v] == 1}}
         list   {string is list $v}
         dict   {expr {[string is list $v] && [llength $v] % 2 == 0}}
-        default {return 1}
+        default {expr {![string match ::* $t] || ![catch {::tjit::rec::Read $t $v 0}]}}
     }
 }
 
@@ -113,7 +121,7 @@ proc ::tjit::sig::parse {name arglist args} {
         set word [lindex $a 0]
         set default [expr {$hasDefault ? [lindex $a 1] : ""}]
         # split "name:type"; a single colon only ("::" would be namespace syntax)
-        if {[regexp {^([^:]+):([^:]+)$} $word -> pname ptype]} {
+        if {[regexp {^([^:]+):((?:::)?[^:]+(?:::[^:]+)*)$} $word -> pname ptype]} {
             set ptype [CheckType $ptype "parameter \"$pname\""]
         } elseif {[string first : $word] >= 0} {
             Fail "bad parameter name \"$word\": use name:type"

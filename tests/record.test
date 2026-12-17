@@ -1,0 +1,403 @@
+# record.test -- typed records, ::tjit::data::record (design.md §60): the
+# definition, the command of a record, and the field accesses compiled
+# inline in a tjit::proc
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint record [llength [info commands ::jtmir::record]]
+testConstraint memtime [expr {![catch {tjit::memtime {set x 1}}]}]
+testConstraint thread [expr {![catch {package require Thread}]}]
+namespace import ::tjit::data::record ::tjit::data::vec
+
+record Point {x:double y:double}
+record Item {id:int {name:string {}} {tags:list {}} {opts:dict {}} {on:bool no}}
+record Shape {{label:string none} {at:Point {x 0 y 0}} {n:int 0}}
+
+# the code and message of a script
+proc err {script} {
+    list [catch {uplevel 1 $script} r o] $r [dict get $o -errorcode]
+}
+# does compiled code of a proc call the dict commands?
+proc slow {name} {
+    expr {[dict get [tjit::report $name] escapes] > 0}
+}
+
+# ---- definition and command
+
+test record-1.1 {new: fields in the declared order, converted to their types} record {
+    list [Point new y 2 x 1] [Item new id 0x10 on yes]
+} {{x 1.0 y 2.0} {id 16 name {} tags {} opts {} on 1}}
+test record-1.2 {from: a dict, the defaults filled in; a record is itself} record {
+    set p [Point from {y 1 x 2}]
+    list $p [Shape from {n 3}] [Point from $p]
+} {{x 2.0 y 1.0} {label none at {x 0 y 0} n 3} {x 2.0 y 1.0}}
+test record-1.3 {fields and is} record {
+    list [Item fields] [Point is {x 1 y 2}] [Point is {x 1}] [Point is {x 1 y 2 z 3}] \
+        [Point is {x a y 2}] [Point is "a \{"] [Shape is {label a at {x 1 y 2} n 1}] [Shape is {label a at {x 1} n 1}]
+} {{id name tags opts on} 1 0 0 0 0 1 0}
+test record-1.4 {a record is a dict to Tcl} record {
+    set p [Point new x 1 y 2]
+    set q $p
+    dict set q x 9
+    list [dict get $p x] [dict size $p] [dict keys $p] $q $p [llength $p]
+} {1.0 2 {x y} {x 9 y 2.0} {x 1.0 y 2.0} 4}
+test record-1.5 {errors of new and from} record {
+    list [err {Point new x 1}] [err {Point new x 1 y 2 z 3}] [err {Point new x 1 y a}] \
+        [err {Item new id 1.5}] [err {Point from {a b c}}] [err {Point new x}] [err {Point foo}]
+} {{1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}} {1 {record ::Point has no field "z"} {TJIT RECORD FIELD z}} {1 {expected floating-point number but got "a"} {TCL VALUE NUMBER}} {1 {expected integer but got "1.5"} {TCL VALUE NUMBER}} {1 {expected a record ::Point (a dict of its fields) but got "a b c"} {TJIT RECORD VALUE}} {1 {wrong # args: should be "Point new ?field value ...?"} {TCL WRONGARGS}} {1 {bad subcommand "foo": must be new, from, fields, or is} {TCL LOOKUP INDEX subcommand foo}}}
+test record-1.6 {errors of the definition} record {
+    list [err {record R {}}] [err {record R {x}}] [err {record R {x:int x:int}}] \
+        [err {record R {x:foo}}] [err {record R {{x:int a}}}] [err {record R {r:R}}] [err {record ::nons::R {x:int}}]
+} {{1 {record R needs at least one field} {TJIT RECORD FIELD}} {1 {bad field "x" of record R: name:type or {name:type default}} {TJIT RECORD FIELD}} {1 {duplicate field "x" of record R} {TJIT RECORD FIELD}} {1 {unknown type "foo" of field "x" of record R (expected one of: int, double, bool, string, list, dict, obj, or a record defined before)} {TJIT RECORD TYPE}} {1 {default value "a" of field "x" of record R is not a valid int} {TJIT RECORD DEFAULT}} {1 {unknown type "R" of field "r" of record R (expected one of: int, double, bool, string, list, dict, obj, or a record defined before)} {TJIT RECORD TYPE}} {1 {can't create record "::nons::R": unknown namespace} {TJIT RECORD NAME}}}
+test record-1.7 {the command without libjtmir gives the same answers} record {
+    set bad {}
+    foreach c {
+        {Point new y 2 x 1} {Item new id 0x10 on yes} {Shape from {n 3}} {Item fields}
+        {Point is {x 1 y 2}} {Point is {x 1}} {Point new x 1} {Point new x 1 y 2 z 3} {Point from "a \{"}
+    } {
+        set a [catch {{*}$c} ra oa]
+        set b [catch {::tjit::rec::Fallback ::[lindex $c 0] {*}[lrange $c 1 end]} rb ob]
+        if {$a != $b || $ra ne $rb} { lappend bad $c $ra $rb }
+    }
+    set bad
+} {}
+
+# ---- compiled: reading
+
+test record-2.1 {dict get of every field type} record {
+    tjit::proc r21 {i:Item s:Shape} {
+        list [dict get $i id] [dict get $i name] [dict get $i tags] [dict get $i opts] [dict get $i on] \
+            [dict get $s at] [dict get $s at x] [expr {[dict get $i id] * 2 + [dict get $s at y]}]
+    }
+    list [r21 {id 7 name ab tags {a b} opts {k v} on true} {label l at {y 3 x 4} n 1}] [slow r21]
+} {{7 ab {a b} {k v} 1 {y 3 x 4} 4.0 17.0} 0}
+test record-2.2 {a parameter is converted, or refused} record {
+    tjit::proc r22 {p:Point} double { dict get $p x }
+    list [r22 {y 1 x 2}] [r22 [Point new x 5 y 6]] [err {r22 {x 1}}] [err {r22 {x 1 y 2 z 3}}] [err {r22 {x 1 y b}}] [err {r22 abc}]
+} {2.0 5.0 {1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}} {1 {record ::Point has no field "z"} {TJIT RECORD FIELD z}} {1 {expected floating-point number but got "b"} {TCL VALUE NUMBER}} {1 {expected a record ::Point (a dict of its fields) but got "abc"} {TJIT RECORD VALUE}}}
+test record-2.3 {the argument keeps its string} record {
+    tjit::proc r23 {p:Point} { dict get $p x; return $p }
+    set d [dict create y 1 x 2]
+    list [r23 $d] $d [r23 { x  1 y 2 }]
+} {{y 1 x 2} {y 1 x 2} { x  1 y 2 }}
+test record-2.4 {dict exists and dict getdef} record {
+    tjit::proc r24 {s:Shape k} {
+        list [dict exists $s n] [dict exists $s zz] [dict exists $s at x] [dict exists $s at q] [dict exists $s $k] \
+            [dict exists $s at $k] [dict exists $s label $k] [dict getdef $s n 5] [dict getdef $s zz 5]
+    }
+    list [r24 {label l at {x 1 y 2} n 3} x] [r24 {label {x 1} at {x 1 y 2} n 3} n] [r24 {label {x 1} at {x 1 y 2} n 3} x]
+} {{1 0 1 0 0 1 0 3 5} {1 0 1 0 1 0 0 3 5} {1 0 1 0 0 1 1 3 5}}
+test record-2.5 {keys known at run time, and into a dict field} record {
+    tjit::proc r25 {i:Item k} { list [dict get $i $k] [dict get $i opts a] }
+    list [r25 {id 1 name n tags {} opts {a 5} on 0} id] [r25 {id 1 name n tags {} opts {a 5} on 0} name] \
+        [err {r25 {id 1 name n tags {} opts {a 5} on 0} zz}] [err {r25 {id 1 name n tags {} opts {b 5} on 0} id}]
+} {{1 5} {n 5} {1 {key "zz" not known in dictionary} {TCL LOOKUP DICT zz}} {1 {key "a" not known in dictionary} {TCL LOOKUP DICT a}}}
+test record-2.6 {a field the record does not have: a compile error} record {
+    list [compileError r26 {p:Point} {dict get $p z}] [compileError r26b {p:::Shape} {dict get $p at z}]
+} {{{TJIT COMPILE} {tjit::proc ::ce::r26::r26: dict get: record ::Point has no field "z"
+    at line 1: dict get $p z}} {{TJIT COMPILE} {tjit::proc ::ce::r26b::r26b: dict get: record ::Point has no field "z"
+    at line 1: dict get $p at z}}}
+
+# ---- compiled: changing
+
+test record-3.1 {dict set: in place, the other holders keep their value} record {
+    tjit::proc r31 {p:Point} {
+        set q $p
+        dict set p x 5
+        dict set p y [dict get $p x]
+        dict set q y -1
+        list $p $q
+    }
+    set a [Point new x 1 y 2]
+    list [r31 $a] $a [slow r31]
+} {{{x 5.0 y 5.0} {x 1.0 y -1.0}} {x 1.0 y 2.0} 0}
+test record-3.2 {dict set of every field type, from every kind of value} record {
+    tjit::proc r32 {i:Item s n:int d:double} {
+        dict set i id $n; dict set i name $d; dict set i tags [list $n $s]; dict set i on $d
+        set a $i
+        dict set i id $s; dict set i name $n; dict set i on $s
+        list $a $i
+    }
+    r32 {id 0 name {} tags {} opts {} on 0} 12 3 0.5
+} {{id 3 name 0.5 tags {3 12} opts {} on 1} {id 12 name 3 tags {3 12} opts {} on 1}}
+test record-3.3 {a value that is not of the field's type: an error, the record as it was} record {
+    tjit::proc r33 {i:Item s} {
+        set c [catch {dict set i id $s} m]
+        set d [catch {dict set i on $s} n]
+        list $c $m $d $n $i
+    }
+    r33 {id 1 name {} tags {} opts {} on 0} ab
+} {1 {expected integer but got "ab"} 1 {expected boolean value but got "ab"} {id 1 name {} tags {} opts {} on 0}}
+test record-3.4 {a nested record: copied on write at every level} record {
+    tjit::proc r34 {s:Shape} {
+        set at [dict get $s at]
+        set t $s
+        dict set s at x 10
+        dict set t at y 20
+        dict set at x 30
+        list $s $t $at
+    }
+    r34 {label l at {x 1 y 2} n 0}
+} {{label l at {x 10.0 y 2.0} n 0} {label l at {x 1.0 y 20.0} n 0} {x 30.0 y 2.0}}
+test record-3.5 {the whole nested record, checked} record {
+    tjit::proc r35 {s:Shape v} { dict set s at $v; dict get $s at x }
+    list [r35 {label l at {x 1 y 2} n 0} {x 8 y 9}] [err {r35 {label l at {x 1 y 2} n 0} {x 8}}]
+} {8.0 {1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}}}
+test record-3.6 {dict incr, lappend, append} record {
+    tjit::proc r36 {i:Item k} {
+        dict incr i id; dict incr i id 10; dict lappend i tags a; dict lappend i tags {b c}
+        dict append i name xy; dict incr i $k; dict append i name $k
+        return $i
+    }
+    set v {id 1 name n tags {} opts {} on 0}
+    list [r36 $v id] [err {r36 $v tags}] [err {r36 $v zz}] [err {r36 $v on}] $v
+} {{id 13 name nxyid tags {a {b c}} opts {} on 0} {1 {expected integer but got a list} NONE} {1 {record ::Item has no field "zz"} {TJIT RECORD FIELD zz}} {1 {dict incr: field "on" of record ::Item is a bool} {TJIT RECORD TYPE}} {id 1 name n tags {} opts {} on 0}}
+test record-3.7 {dict set with keys known at run time, and into a dict field} record {
+    tjit::proc r37 {i:Item k v} { dict set i $k $v; dict set i opts $k $v; dict set i opts a b 1; return $i }
+    set v {id 1 name n tags {} opts {} on 0}
+    list [r37 $v id 5] [r37 $v name 5] [err {r37 $v id x}] [err {r37 $v q x}] $v
+} {{id 5 name n tags {} opts {id 5 a {b 1}} on 0} {id 1 name 5 tags {} opts {name 5 a {b 1}} on 0} {1 {expected integer but got "x"} {TCL VALUE NUMBER}} {1 {record ::Item has no field "q"} {TJIT RECORD FIELD q}} {id 1 name n tags {} opts {} on 0}}
+test record-3.8 {the record into its own field} record {
+    tjit::proc r38 {i:Item} { dict set i name $i; dict lappend i tags $i; dict get $i name }
+    r38 {id 1 name n tags {} opts {} on 0}
+} {id 1 name n tags {} opts {} on 0}
+test record-3.9 {misuse of a field: compile errors} record {
+    lmap {n b} {
+        r39a {dict set i zz 1} r39b {dict set i id 1.5} r39c {dict unset i id}
+        r39d {dict append i id 1} r39e {dict lappend i on 1} r39f {dict incr i on}
+    } { regsub {\n.*} [lindex [compileError $n {i:Item} $b] 1] {} }
+} {{tjit::proc ::ce::r39a::r39a: dict set: record ::Item has no field "zz"} {tjit::proc ::ce::r39b::r39b: dict set: field "id" of record ::Item is int, got double} {tjit::proc ::ce::r39c::r39c: dict unset on a record ::Item: its fields are fixed (use a dict)} {tjit::proc ::ce::r39d::r39d: dict append: field "id" of record ::Item is int} {tjit::proc ::ce::r39e::r39e: dict lappend: field "on" of record ::Item is bool} {tjit::proc ::ce::r39f::r39f: dict incr: field "on" of record ::Item is bool}}
+test record-3.10 {dict incr past 64 bits: an error, as incr} record {
+    tjit::proc r310 {i:Item} { dict incr i id }
+    err {r310 {id 9223372036854775807 name n tags {} opts {} on 0}}
+} {1 {integer overflow in tjit::proc (value does not fit in 64 bits)} {TJIT OVERFLOW}}
+
+# ---- compiled: constructors, variables, calls
+
+test record-4.1 {new with literal fields: built in place, typed} record {
+    tjit::proc r41 {a b:int} {
+        set p [Point new y $b x $a]
+        dict set p x [expr {[dict get $p x] + 1}]
+        set i [Item new id $b name $a]
+        list $p $i [Shape new] [Shape new at $p]
+    }
+    list [r41 1 2] [slow r41] [err {r41 z 2}]
+} {{{x 2.0 y 2.0} {id 2 name 1 tags {} opts {} on 0} {label none at {x 0 y 0} n 0} {label none at {x 2.0 y 2.0} n 0}} 0 {1 {expected floating-point number but got "z"} {TCL VALUE NUMBER}}}
+test record-4.2 {new with fields known at run time; errors of literal ones} record {
+    tjit::proc r42 {k} { set p [Point new $k 1 y 2]; dict get $p x }
+    list [r42 x] [err {r42 q}] \
+        [regsub {\n.*} [lindex [compileError r42b {} {Point new x 1}] 1] {}] \
+        [regsub {\n.*} [lindex [compileError r42c {} {Point new x 1 q 1}] 1] {}]
+} {1.0 {1 {record ::Point has no field "q"} {TJIT RECORD FIELD q}} {tjit::proc ::ce::r42b::r42b: record ::Point: missing field "y"} {tjit::proc ::ce::r42c::r42c: record ::Point has no field "q"}}
+test record-4.3 {from: records of a list} record {
+    tjit::proc r43 {l} {
+        set s 0.0
+        foreach e $l { set p [Point from $e]; set s [expr {$s + [dict get $p x] * [dict get $p y]}] }
+        return $s
+    }
+    list [r43 [list [Point new x 1 y 2] {x 3 y 4} {y 5 x 6}]] [slow r43]
+} {44.0 0}
+test record-4.4 {a variable that also holds other values: the dict commands} record {
+    tjit::proc r44 {a} {
+        if {$a} { set p [Point new x 1 y 2] } else { set p {z 3} }
+        dict set p w 4
+        return $p
+    }
+    list [r44 1] [r44 0]
+} {{x 1.0 y 2.0 w 4} {z 3 w 4}}
+test record-4.5 {results and arguments of other procs, defaults, a tail call} record {
+    tjit::proc r45a {{p:Point {x 1 y 2}} {dx:double 1}} Point { dict set p x [expr {[dict get $p x] + $dx}]; return $p }
+    tjit::proc r45b {p:Point n:int} Point {
+        if {$n == 0} { return $p }
+        dict set p y [expr {[dict get $p y] * 2}]
+        tailcall r45b $p [expr {$n - 1}]
+    }
+    tjit::proc r45 {} { set q [r45a]; set r [r45a $q 10]; list $q $r [dict get [r45a] x] [r45b $r 10] }
+    list [r45] [r45a] [r45b {x 0 y 1} 3]
+} {{{x 2.0 y 2.0} {x 12.0 y 2.0} 2.0 {x 12.0 y 2048.0}} {x 2.0 y 2.0} {x 0.0 y 8.0}}
+test record-4.6 {a result that is not the record declared} record {
+    tjit::proc r46 {v} Point { return $v }
+    tjit::proc r46b {v} Point { try { return $v } finally { set v 0 } }
+    list [r46 {x 1 y 2}] [err {r46 {x 1}}] [err {r46 {}}] [r46b {x 1 y 2}] [err {r46b 5}]
+} {{x 1 y 2} {1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}} {1 {record ::Point: missing field "x"} {TJIT RECORD FIELD x}} {x 1 y 2} {1 {expected a record ::Point (a dict of its fields) but got "5"} {TJIT RECORD VALUE}}}
+test record-4.7 {a default that is not the record} record {
+    err {tjit::proc r47 {{p:Point {x 1}}} {}}
+} {1 {default value "x 1" of parameter "p" is not a valid ::Point} {TJIT SIGNATURE}}
+test record-4.8 {-types, names relative to the namespace, imported} record {
+    namespace eval ::rn {
+        ::tjit::data::record Pt {a:int}
+        namespace export Pt
+        tjit::proc f {p} {dict get $p a} -types {p Pt -> int}
+        namespace eval sub { namespace import ::rn::Pt; tjit::proc g {p:Pt} { expr {[dict get $p a] + [dict get [Pt new a 5] a]} } }
+    }
+    tjit::proc r48 {p:rn::Pt q:::rn::Pt} { expr {[dict get $p a] - [dict get $q a]} }
+    list [rn::f {a 4}] [rn::sub::g {a 4}] [r48 {a 4} {a 1}] [err {tjit::proc r48b {p:Pt} {}}]
+} {4 9 3 {1 {unknown type "Pt" for parameter "p" (expected one of: int, double, bool, char, string, bytes, list, dict, obj, or a tjit::data::record)} {TJIT SIGNATURE}}}
+test record-4.9 {an unset variable, unset and set again} record {
+    tjit::proc r49 {p:Point} { unset p; set c [catch {dict get $p x} m]; set p [Point new x 3 y 4]; list $c $m [dict get $p x] }
+    tjit::proc r49b {p:Point} { unset p; dict set p x 1; return $p }
+    list [r49 {x 1 y 2}] [r49b {x 1 y 2}]
+} {{1 {can't read "p": no such variable} 3.0} {x 1}}
+
+# ---- the representation changed by others
+
+test record-5.1 {used as a dict, a list, a string between accesses} record {
+    tjit::proc r51 {p:Point} {
+        set r {}
+        lappend r [dict get $p x] [dict size $p] [dict get $p x] [llength $p] [dict get $p y] [lindex $p 1]
+        dict set p x 7
+        lappend r [string length $p] [string index $p 2] [dict get $p x] [string index $p 2] [dict keys $p]
+        dict set p y 8
+        for {set i 0} {$i < 3} {incr i} { lappend r [string index $p end]; dict set p y $i }
+        lappend r [string range $p 0 4] $p
+    }
+    r51 {x 1 y 2}
+} {1.0 2 1.0 4 2.0 1 11 7 7.0 7 {x y} 0 0 0 {x 7.0} {x 7.0 y 2.0}}
+test record-5.2 {tjit::tcl, dict for, dict with: the dict commands} record {
+    tjit::proc r52 {p:Point} {
+        tjit::tcl {p} { dict set p x 100 }
+        set r [dict get $p x]
+        dict for {k v} $p { lappend r $k $v }
+        return $r
+    }
+    tjit::proc r52b {p:Point} { dict with p { set x 5 }; return $p }
+    list [r52 {x 1 y 2}] [r52b {x 1 y 2}]
+} {{100 x 100 y 2} {x 5 y 2}}
+test record-5.5 {dict merge, replace, remove, map, filter: plain dicts} record {
+    set body {
+        list [dict merge $p {z 1}] [dict merge {a 0} $p] [dict merge $p {x abc}] [dict replace $p q 1] [dict remove $p x] \
+            [dict map {k v} $p {string cat $v !}] [dict filter $p key x] [dict values $p] $p
+    }
+    tjit::proc r55 {p:Point} $body
+    proc r55t {p} $body
+    set d {x 1.0 y 2.0}
+    list [expr {[r55 $d] eq [r55t $d]}] [expr {[r55 [Point new x 1 y 2]] eq [r55t $d]}] [lrange [r55 $d] 0 2]
+} {1 1 {{x 1.0 y 2.0 z 1} {a 0 x 1.0 y 2.0} {x abc y 2.0}}}
+test record-5.3 {in a namespace variable: a dict} record {
+    namespace eval ::rv { variable v }
+    tjit::proc ::rv::f {} { variable v; set v [Point new x 1 y 2]; dict set v x 5; dict set v z 1; list $v [dict get $v y] }
+    ::rv::f
+} {{x 5 y 2.0 z 1} 2.0}
+test record-5.4 {a vec in a field} record {
+    record RV {v:obj n:int}
+    tjit::proc r54 {} {
+        set r [RV new v [vec new int32 3] n 0]
+        set v [dict get $r v]; vec set v 1 9; dict set r v $v; dict incr r n
+        list $r [vec get [dict get $r v] 1]
+    }
+    r54
+} {{v {0 9 0} n 1} 9}
+
+# ---- same results as Tcl
+
+test record-6.1 {the same body, interpreted} record {
+    set body {
+        set t $s
+        for {set i 0} {$i < $k} {incr i} {
+            dict set s at x [expr {[dict get $s at x] + $i * 0.5}]
+            dict incr s n 2
+            if {$i % 3 == 0} { set t $s }
+            if {[dict exists $s label] && $i == 4} { dict append s label - $i }
+        }
+        list $s $t [dict get $s n] [dict get $t at]
+    }
+    set cases {}
+    foreach k {0 1 5 9} { lappend cases [list {label l at {x 0.5 y 1.5} n 0} $k] }
+    set bad {}
+    tjit::proc r61 {s:Shape k:int} [string map {{- $i} {-}} $body]
+    proc r61t {s k} [string map {{- $i} {-}} $body]
+    foreach c $cases { if {[r61 {*}$c] ne [r61t {*}$c]} { lappend bad $c [r61 {*}$c] [r61t {*}$c] } }
+    set bad
+} {}
+test record-6.2 {-tierup: interpreted, then compiled} -constraints record -body {
+    tjit::configure -tierup 3
+    tjit::proc r62 {p:Point} Point { dict set p x [expr {[dict get $p y] + 0.5}]; return $p } -module rec62
+    lmap i {1 2 3 4 5} { r62 {x 1.0 y 2.0} }
+} -cleanup { tjit::configure -tierup 0 } -result {{x 2.5 y 2.0} {x 2.5 y 2.0} {x 2.5 y 2.0} {x 2.5 y 2.0} {x 2.5 y 2.0}}
+
+test record-6.3 {the analysis settles in a few rounds} -constraints record -setup {
+    set ::r63 0
+    trace add execution ::tjit::analyze::once enter {apply {{args} { incr ::r63 }}}
+} -body {
+    tjit::proc r63 {s:Shape p a} {
+        foreach e $a { set q [Point from $e]; dict set q x 1; set s [Shape new at $q]; set p $q; lappend r $p }
+        dict get $s at x
+    } -module rec63
+    tjit::compile rec63
+    expr {$::r63 < 8 ? "ok" : $::r63}
+} -cleanup {
+    foreach t [trace info execution ::tjit::analyze::once] { trace remove execution ::tjit::analyze::once {*}$t }
+} -result ok
+
+# ---- redefinition, cache, threads, memory
+
+test record-7.1 {a record redefined: the procs are compiled again} record {
+    record RD {a:int}
+    record RO {r:RD}
+    tjit::proc r71 {o:RO} { dict get $o r a }
+    set r [list [r71 {r {a 1}}]]
+    record RD {a:int}                  ;# the same: nothing changes
+    lappend r [dict get $::tjit::modules :: state]
+    record RD {a:double b:int}
+    lappend r [r71 {r {a 1 b 2}}] [err {r71 {r {a 1}}}] [RO is {r {a 1}}] [RO is {r {a 1 b 2}}]
+    lappend r [lindex [err {record RD {o:RO}}] 1]
+} {1 compiled 1.0 {1 {record ::RD: missing field "b"} {TJIT RECORD FIELD b}} 0 1 {record RD would contain itself}}
+test record-7.2 {a record deleted is no longer a type} record {
+    record RX {a:int}
+    rename RX {}
+    lindex [err {tjit::proc r72 {p:RX} {}}] 0
+} 1
+test record-7.3 {from the cache on disk; not after the record changed} -constraints record -setup {
+    set dir [file tempdir]
+    set f [makeFile [string map [list @LIB@ [file join $::jt_here .. lib] @DIR@ $dir] {
+        set auto_path [linsert $auto_path 0 {@LIB@}]
+        package require tjit
+        tjit::configure -cache {@DIR@}
+        ::tjit::data::record P [lindex $argv 0]
+        tjit::proc f {p:P} { dict set p a 2; list [dict get $p a] $p [P new a 1] }
+        puts [list [f {a 1}] [dict get [tjit::cache info] hits]]
+    }] rec73.tcl]
+} -body {
+    lmap d {a:int a:int a:double a:double} { exec [interpreter] $f $d }
+} -cleanup { removeFile rec73.tcl; file delete -force $dir } -result {{{2 {a 2} {a 1}} 0} {{2 {a 2} {a 1}} 1} {{2.0 {a 2.0} {a 1.0}} 0} {{2.0 {a 2.0} {a 1.0}} 1}}
+test record-7.4 {in several threads} {record thread} {
+    set ts [lmap i {1 2 3 4} {
+        thread::create [string map [list @LIB@ [file join $::jt_here .. lib]] {
+            set auto_path [linsert $auto_path 0 {@LIB@}]
+            package require tjit
+            tjit::configure -cache ""
+            ::tjit::data::record P {x:double s:string}
+            tjit::proc f {p:P n:int} {
+                for {set i 0} {$i < $n} {incr i} { dict set p x [expr {[dict get $p x] + 1}]; dict set p s $i }
+                return $p
+            }
+            thread::wait
+        }]
+    }]
+    foreach t $ts { thread::send -async $t {f {x 0 s a} 20000} ::r74($t) }
+    set r [lmap t $ts { if {![info exists ::r74($t)]} { vwait ::r74($t) }; set ::r74($t) }]
+    foreach t $ts { thread::release $t }
+    lsort -unique $r
+} {{x 20000.0 s 19999}}
+test record-7.5 {no object leaked, errors included} {record memtime} {
+    tjit::proc r75 {s:Shape i:Item k n:int} {
+        for {set j 0} {$j < $n} {incr j} {
+            set t $s
+            dict set s at x $j; dict set t at [Point new x 1 y $j]; dict set s label $k$j
+            dict lappend i tags $j; dict set i tags {}; dict set i opts $k $j
+            dict set i $k $j
+            set q [dict get $i $k]
+            catch {dict set i id zz$j}
+            catch {Point new x $j y zz$j}
+            catch {Shape new label a$j at [list x $j]}
+            catch {Point from $q}
+            set u [Item new id $j name $k$j tags [list $j]]
+            append u x
+        }
+    }
+    set a {label l at {x 1 y 2} n 0}; set b {id 0 name {} tags {} opts {} on 0}
+    r75 $a $b name 10
+    set m [tjit::memtime {r75 $a $b name 2000}]
+    expr {[dict get $m allocs] - [dict get $m frees] < 100 ? "ok" : $m}
+} ok
+
+cleanupTests

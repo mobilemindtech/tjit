@@ -3621,6 +3621,406 @@ JT_FN void jt_vec_init(Tcl_Interp *interp) {
     Tcl_CreateObjCommand2(interp, "::tjit::data::vec", jt_vec_cmd, NULL, NULL);
 }
 
+/* ---- typed records, ::tjit::data::record (design.md §60) ---- */
+
+TCL_DECLARE_MUTEX(jt_recLock)
+static Tcl_HashTable jt_recdefs;        /* signature -> JtRecDef, every thread */
+static int jt_recdefs_ok;
+
+static const char *const jt_rec_types[] = { "int", "double", "bool", "string", "list", "dict", "obj", NULL };
+static const int jt_rec_kinds[] = { JT_R_INT, JT_R_DOUBLE, JT_R_BOOL, JT_R_OBJ, JT_R_OBJ, JT_R_OBJ, JT_R_OBJ };
+
+/* the definition of a signature: a list {NAME {FIELD TYPE ?DEFAULT?} ...},
+ * TYPE a field type or the signature of a record.  One per signature and
+ * process, never freed: definitions are compared by address, and compiled
+ * code (of any thread, or from the cache) holds them */
+JT_FN const JtRecDef *jt_rec_def(const char *sig) {
+    Tcl_HashEntry *h;
+    JtRecDef *d;
+    Tcl_Size n, fn, i, k;
+    const char **e, **f;
+    int isnew;
+    Tcl_MutexLock(&jt_recLock);
+    if (!jt_recdefs_ok) { Tcl_InitHashTable(&jt_recdefs, TCL_STRING_KEYS); jt_recdefs_ok = 1; }
+    h = Tcl_FindHashEntry(&jt_recdefs, sig);
+    d = h ? (JtRecDef *)Tcl_GetHashValue(h) : NULL;
+    Tcl_MutexUnlock(&jt_recLock);
+    if (d) return d;
+    if (Tcl_SplitList(NULL, sig, &n, &e) != TCL_OK) return NULL;
+    if (n < 2) { Tcl_Free((char *)e); return NULL; }
+    d = (JtRecDef *)Tcl_Alloc(sizeof *d + (size_t)(n - 1) * sizeof d->f[0]);
+    d->n = (int)n - 1;
+    d->name = strcpy((char *)Tcl_Alloc(strlen(e[0]) + 1), e[0]);
+    for (i = 0; i < n - 1; i++) {
+        JtRecField *x = &d->f[i];
+        if (Tcl_SplitList(NULL, e[i + 1], &fn, &f) != TCL_OK) return NULL;
+        if (fn < 2) return NULL;
+        x->len = (Tcl_Size)strlen(f[0]);
+        x->name = strcpy((char *)Tcl_Alloc((size_t)x->len + 1), f[0]);
+        x->def = fn > 2 ? strcpy((char *)Tcl_Alloc(strlen(f[2]) + 1), f[2]) : NULL;
+        x->sub = NULL;
+        for (k = 0; jt_rec_types[k] && strcmp(jt_rec_types[k], f[1]) != 0; k++) {}
+        if (jt_rec_types[k]) x->kind = jt_rec_kinds[k];
+        else {
+            x->kind = JT_R_OBJ;
+            if (!(x->sub = jt_rec_def(f[1]))) return NULL;
+        }
+        Tcl_Free((char *)f);
+    }
+    Tcl_Free((char *)e);
+    Tcl_MutexLock(&jt_recLock);
+    h = Tcl_CreateHashEntry(&jt_recdefs, sig, &isnew);
+    /* another thread made it meanwhile: that one (this one is lost) */
+    if (isnew) Tcl_SetHashValue(h, d); else d = (JtRecDef *)Tcl_GetHashValue(h);
+    Tcl_MutexUnlock(&jt_recLock);
+    return d;
+}
+static int jt_rec_index(const JtRecDef *d, Tcl_Obj *key) {
+    Tcl_Size len;
+    const char *s = Tcl_GetStringFromObj(key, &len);
+    int i;
+    for (i = 0; i < d->n; i++) {
+        if (d->f[i].len == len && memcmp(d->f[i].name, s, (size_t)len) == 0) return i;
+    }
+    return -1;
+}
+static int jt_rec_nofield(Tcl_Interp *interp, const JtRecDef *d, Tcl_Obj *key) {
+    if (interp) {
+        Tcl_SetObjResult(interp, Tcl_ObjPrintf("record %s has no field \"%s\"", d->name, Tcl_GetString(key)));
+        Tcl_SetErrorCode(interp, "TJIT", "RECORD", "FIELD", Tcl_GetString(key), (char *)NULL);
+    }
+    return TCL_ERROR;
+}
+/* value o as the content of field i, into *s (an object: a new reference) */
+static int jt_rec_conv(Tcl_Interp *interp, const JtRecDef *d, int i, Tcl_Obj *o, JtRecSlot *s) {
+    const JtRecField *f = &d->f[i];
+    switch (f->kind) {
+    case JT_R_INT: return Tcl_GetWideIntFromObj(interp, o, &s->w);
+    case JT_R_DOUBLE: return Tcl_GetDoubleFromObj(interp, o, &s->d);
+    case JT_R_BOOL: {
+        int b;
+        if (Tcl_GetBooleanFromObj(interp, o, &b) != TCL_OK) return TCL_ERROR;
+        s->w = b;
+        return TCL_OK;
+    }
+    default:
+        if (f->sub && !jt_rec_of(interp, o, f->sub)) return TCL_ERROR;
+        s->o = o;
+        Tcl_IncrRefCount(o);
+        return TCL_OK;
+    }
+}
+/* the content of field i as an object (refCount 0 when new) */
+static Tcl_Obj *jt_rec_box(const JtRec *r, int i) {
+    switch (r->def->f[i].kind) {
+    case JT_R_DOUBLE: return Tcl_NewDoubleObj(r->f[i].d);
+    case JT_R_INT: case JT_R_BOOL: return Tcl_NewWideIntObj(r->f[i].w);
+    default: return r->f[i].o;
+    }
+}
+JT_FN JtRec *jt_rec_alloc(const JtRecDef *d) {
+    JtRec *r = (JtRec *)Tcl_Alloc(sizeof *r + (size_t)d->n * sizeof r->f[0]);
+    r->def = d;
+    memset(r->f, 0, (size_t)d->n * sizeof r->f[0]);
+    return r;
+}
+JT_FN void jt_rec_drop(JtRec *r) {
+    int i;
+    for (i = 0; i < r->def->n; i++) {
+        if (r->def->f[i].kind == JT_R_OBJ && r->f[i].o) Tcl_DecrRefCount(r->f[i].o);
+    }
+    Tcl_Free((char *)r);
+}
+/* a new value (refCount 0) holding r */
+JT_FN Tcl_Obj *jt_rec_obj(JtRec *r) {
+    Tcl_Obj *o = Tcl_NewObj();
+    Tcl_InvalidateStringRep(o);
+    o->internalRep.twoPtrValue.ptr1 = r;
+    o->internalRep.twoPtrValue.ptr2 = NULL;
+    o->typePtr = jt_rectp;
+    return o;
+}
+static void jt_rec_freerep(Tcl_Obj *o) {
+    jt_rec_drop(JT_REC_P(o));
+    o->typePtr = NULL;
+}
+static void jt_rec_duprep(Tcl_Obj *src, Tcl_Obj *dst) {
+    const JtRec *s = JT_REC_P(src);
+    JtRec *r = jt_rec_alloc(s->def);
+    int i;
+    memcpy(r->f, s->f, (size_t)s->def->n * sizeof r->f[0]);
+    for (i = 0; i < s->def->n; i++) {
+        if (s->def->f[i].kind == JT_R_OBJ) Tcl_IncrRefCount(r->f[i].o);
+    }
+    dst->internalRep.twoPtrValue.ptr1 = r;
+    dst->internalRep.twoPtrValue.ptr2 = NULL;
+    dst->typePtr = src->typePtr;
+}
+/* the string: the dict of the fields, in the order declared */
+static void jt_rec_updstr(Tcl_Obj *o) {
+    const JtRec *r = JT_REC_P(o);
+    Tcl_Obj *l = Tcl_NewListObj(2 * (Tcl_Size)r->def->n, NULL);
+    Tcl_Size len;
+    const char *s;
+    int i;
+    Tcl_IncrRefCount(l);
+    for (i = 0; i < r->def->n; i++) {
+        Tcl_ListObjAppendElement(NULL, l, Tcl_NewStringObj(r->def->f[i].name, r->def->f[i].len));
+        Tcl_ListObjAppendElement(NULL, l, jt_rec_box(r, i));
+    }
+    s = Tcl_GetStringFromObj(l, &len);
+    o->bytes = (char *)Tcl_Alloc((size_t)len + 1);
+    memcpy(o->bytes, s, (size_t)len + 1);
+    o->length = len;
+    Tcl_DecrRefCount(l);
+}
+static const Tcl_ObjType jt_rec_objtype = {
+    "tjit.record", jt_rec_freerep, jt_rec_duprep, jt_rec_updstr, NULL, TCL_OBJTYPE_V0
+};
+
+/* the fields of the dict o; with fill, the defaults for the missing ones.
+ * NULL with an error: not a dict, a field missing or unknown, a value that
+ * is not of its field's type */
+static JtRec *jt_rec_read(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d, int fill) {
+    Tcl_DictSearch s;
+    Tcl_Obj *k, *x;
+    Tcl_Size n;
+    JtRec *r;
+    char *seen;
+    int i, done, rc = TCL_OK;
+    if (Tcl_DictObjSize(NULL, o, &n) != TCL_OK) {
+        if (interp) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("expected a record %s (a dict of its fields) but got \"%.50s%s\"",
+                d->name, Tcl_GetString(o), o->length > 50 ? "..." : ""));
+            Tcl_SetErrorCode(interp, "TJIT", "RECORD", "VALUE", (char *)NULL);
+        }
+        return NULL;
+    }
+    r = jt_rec_alloc(d);
+    seen = (char *)Tcl_Alloc((size_t)d->n);
+    memset(seen, 0, (size_t)d->n);
+    /* converting a value may change its representation, not the dict's:
+     * unless the value is the dict itself, which no dict holds */
+    Tcl_DictObjFirst(NULL, o, &s, &k, &x, &done);
+    for (; !done && rc == TCL_OK; Tcl_DictObjNext(&s, &k, &x, &done)) {
+        if ((i = jt_rec_index(d, k)) < 0) rc = jt_rec_nofield(interp, d, k);
+        else if ((rc = jt_rec_conv(interp, d, i, x, &r->f[i])) == TCL_OK) seen[i] = 1;
+    }
+    Tcl_DictObjDone(&s);
+    for (i = 0; i < d->n && rc == TCL_OK; i++) {
+        if (seen[i]) continue;
+        if (fill && d->f[i].def) {
+            x = Tcl_NewStringObj(d->f[i].def, -1);
+            Tcl_IncrRefCount(x);
+            rc = jt_rec_conv(interp, d, i, x, &r->f[i]);
+            Tcl_DecrRefCount(x);
+            continue;
+        }
+        rc = TCL_ERROR;
+        if (interp) {
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("record %s: missing field \"%s\"", d->name, d->f[i].name));
+            Tcl_SetErrorCode(interp, "TJIT", "RECORD", "FIELD", d->f[i].name, (char *)NULL);
+        }
+    }
+    Tcl_Free(seen);
+    if (rc != TCL_OK) { jt_rec_drop(r); return NULL; }
+    return r;
+}
+/* the record of an object, converting it (a dict of exactly its fields,
+ * its string kept as written); NULL with an error */
+JT_FN JtRec *jt_rec_of(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d) {
+    JtRec *r;
+    if (JT_REC_IS(o, d)) return JT_REC_P(o);
+    (void)Tcl_GetString(o);
+    if (!(r = jt_rec_read(interp, o, d, 0))) return NULL;
+    Tcl_FreeInternalRep(o);
+    o->internalRep.twoPtrValue.ptr1 = r;
+    o->internalRep.twoPtrValue.ptr2 = NULL;
+    o->typePtr = jt_rectp;
+    return r;
+}
+/* NAME from DICT: o itself when it is a record already, else a new one,
+ * the defaults filled in; a new reference, or NULL with an error */
+JT_FN Tcl_Obj *jt_rec_from(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d) {
+    if (!JT_REC_IS(o, d)) {
+        JtRec *r = jt_rec_read(interp, o, d, 1);
+        if (!r) return NULL;
+        o = jt_rec_obj(r);
+    }
+    Tcl_IncrRefCount(o);
+    return o;
+}
+/* the record in *vp to change in place: unshared (a copy replaces a shared
+ * value), its string let go */
+JT_FN JtRec *jt_rec_own(Tcl_Interp *interp, Tcl_Obj **vp, const JtRecDef *d) {
+    if (!jt_rec_of(interp, *vp, d)) return NULL;
+    /* the other reference is the interpreter's result (as jt_vec_own) */
+    if ((*vp)->refCount == 2 && Tcl_GetObjResult(interp) == *vp) Tcl_ResetResult(interp);
+    if (Tcl_IsShared(*vp)) {
+        Tcl_Obj *c = Tcl_DuplicateObj(*vp);
+        Tcl_IncrRefCount(c);
+        Tcl_DecrRefCount(*vp);
+        *vp = c;
+    }
+    Tcl_InvalidateStringRep(*vp);
+    return JT_REC_P(*vp);
+}
+/* dict get (exists NULL) and dict exists of a path whose keys are known at
+ * run time, or that goes on into a dict field: a new reference, or NULL
+ * with an error (exists: *exists set, NULL returned) */
+JT_FN Tcl_Obj *jt_rec_getk(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d, Tcl_Size nk, Tcl_Obj *const *keys, int *exists) {
+    Tcl_Size k;
+    if (exists) *exists = 0;
+    for (k = 0; k < nk; k++) {
+        Tcl_Obj *x = NULL;
+        if (d) {
+            JtRec *r = jt_rec_of(interp, o, d);
+            int i;
+            if (!r) return NULL;
+            i = jt_rec_index(d, keys[k]);
+            if (i >= 0) { x = jt_rec_box(r, i); d = d->f[i].sub; }
+        } else if (Tcl_DictObjGet(exists ? NULL : interp, o, keys[k], &x) != TCL_OK) return NULL;
+        if (!x) {
+            if (!exists) {
+                Tcl_SetObjResult(interp, Tcl_ObjPrintf("key \"%s\" not known in dictionary", Tcl_GetString(keys[k])));
+                Tcl_SetErrorCode(interp, "TCL", "LOOKUP", "DICT", Tcl_GetString(keys[k]), (char *)NULL);
+            }
+            return NULL;
+        }
+        o = x;
+        if (o->refCount == 0 && k < nk - 1) {
+            /* a number, and the path goes on: no dict */
+            Tcl_IncrRefCount(o);
+            Tcl_DictObjGet(exists ? NULL : interp, o, keys[k + 1], &x);
+            Tcl_DecrRefCount(o);
+            return NULL;
+        }
+    }
+    if (exists) {
+        *exists = 1;
+        if (o->refCount == 0) { Tcl_IncrRefCount(o); Tcl_DecrRefCount(o); }
+        return NULL;
+    }
+    Tcl_IncrRefCount(o);
+    return o;
+}
+static int jt_rec_optype(Tcl_Interp *interp, const JtRecDef *d, int i, const char *what) {
+    Tcl_SetObjResult(interp, Tcl_ObjPrintf("%s: field \"%s\" of record %s is %s", what, d->f[i].name, d->name,
+        d->f[i].sub ? "a record" : d->f[i].kind == JT_R_INT ? "an int" : d->f[i].kind == JT_R_BOOL ? "a bool" : "a double"));
+    Tcl_SetErrorCode(interp, "TJIT", "RECORD", "TYPE", (char *)NULL);
+    return TCL_ERROR;
+}
+/* dict set/incr/lappend/append (JT_DICT_*) on the record in *vp, with keys
+ * known at run time, or a path that goes on into a dict field.  *vp is
+ * never NULL; on an error the fields are as they were */
+JT_FN int jt_rec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const JtRecDef *d, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt) {
+    JtRec *r;
+    JtRecSlot s;
+    int i, rc = TCL_OK;
+    if (!jt_rec_of(interp, *vp, d)) return TCL_ERROR;
+    if ((i = jt_rec_index(d, keys[0])) < 0) return jt_rec_nofield(interp, d, keys[0]);
+    /* the value may be the record itself, or one of its fields */
+    if (val) Tcl_IncrRefCount(val);
+    if (nk > 1) {
+        if (d->f[i].sub) {
+            if (!(r = jt_rec_own(interp, vp, d))) rc = TCL_ERROR;
+            else rc = jt_rec_opv(interp, &r->f[i].o, d->f[i].sub, op, nk - 1, keys + 1, val, amt);
+        } else if (d->f[i].kind != JT_R_OBJ) rc = jt_rec_optype(interp, d, i, "dict set");
+        else if (!(r = jt_rec_own(interp, vp, d))) rc = TCL_ERROR;
+        else rc = jt_dict_opv(interp, &r->f[i].o, op, nk - 1, keys + 1, val, amt);
+    } else if (op == JT_DICT_SET) {
+        if ((rc = jt_rec_conv(interp, d, i, val, &s)) == TCL_OK) {
+            r = jt_rec_own(interp, vp, d);
+            if (d->f[i].kind == JT_R_OBJ) Tcl_DecrRefCount(r->f[i].o);
+            r->f[i] = s;
+        }
+    } else if (op == JT_DICT_INCR) {
+        Tcl_WideInt w = 0;
+        if (d->f[i].sub || d->f[i].kind == JT_R_DOUBLE || d->f[i].kind == JT_R_BOOL) rc = jt_rec_optype(interp, d, i, "dict incr");
+        else if (d->f[i].kind == JT_R_INT) w = JT_REC_P(*vp)->f[i].w;
+        else rc = Tcl_GetWideIntFromObj(interp, JT_REC_P(*vp)->f[i].o, &w);
+        if (rc == TCL_OK && (amt > 0 ? w > JT_WMAX - amt : w < JT_WMIN - amt)) rc = jt_err_overflow(interp);
+        if (rc == TCL_OK) {
+            r = jt_rec_own(interp, vp, d);
+            w += amt;
+            if (d->f[i].kind == JT_R_INT) r->f[i].w = w;
+            else { Tcl_Obj *x = Tcl_NewWideIntObj(w); JT_REC_PUT(r->f[i].o, x); }
+        }
+    } else if (d->f[i].sub || d->f[i].kind != JT_R_OBJ) {
+        rc = jt_rec_optype(interp, d, i, op == JT_DICT_APPEND ? "dict append" : "dict lappend");
+    } else {
+        Tcl_Size n;
+        if (op == JT_DICT_LAPPEND) rc = Tcl_ListObjLength(interp, JT_REC_P(*vp)->f[i].o, &n);
+        if (rc == TCL_OK) {
+            r = jt_rec_own(interp, vp, d);
+            if (Tcl_IsShared(r->f[i].o)) { Tcl_Obj *x = Tcl_DuplicateObj(r->f[i].o); JT_REC_PUT(r->f[i].o, x); }
+            if (op == JT_DICT_APPEND) Tcl_AppendObjToObj(r->f[i].o, val);
+            else Tcl_ListObjAppendElement(NULL, r->f[i].o, val);
+        }
+    }
+    if (val) Tcl_DecrRefCount(val);
+    return rc;
+}
+
+/* the command of a record type: NAME new ?field value ...?, NAME from
+ * DICT, NAME fields, NAME is VALUE */
+static int jt_rec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    static const char *const subs[] = { "new", "from", "fields", "is", NULL };
+    enum { R_NEW, R_FROM, R_FIELDS, R_IS };
+    const JtRecDef *d = (const JtRecDef *)cd;
+    Tcl_Obj *o, *r;
+    int sub, i;
+    if (objc < 2) { Tcl_WrongNumArgs(interp, 1, objv, "subcommand ?arg ...?"); return TCL_ERROR; }
+    if (Tcl_GetIndexFromObj(interp, objv[1], subs, "subcommand", 0, &sub) != TCL_OK) return TCL_ERROR;
+    switch (sub) {
+    case R_NEW: {
+        Tcl_Size k;
+        if (objc % 2) { Tcl_WrongNumArgs(interp, 2, objv, "?field value ...?"); return TCL_ERROR; }
+        o = Tcl_NewDictObj();
+        Tcl_IncrRefCount(o);
+        for (k = 2; k < objc; k += 2) Tcl_DictObjPut(NULL, o, objv[k], objv[k + 1]);
+        r = jt_rec_from(interp, o, d);
+        Tcl_DecrRefCount(o);
+        break;
+    }
+    case R_FROM:
+        if (objc != 3) { Tcl_WrongNumArgs(interp, 2, objv, "dict"); return TCL_ERROR; }
+        r = jt_rec_from(interp, objv[2], d);
+        break;
+    case R_FIELDS:
+        if (objc != 2) { Tcl_WrongNumArgs(interp, 2, objv, NULL); return TCL_ERROR; }
+        r = Tcl_NewListObj(0, NULL);
+        Tcl_IncrRefCount(r);
+        for (i = 0; i < d->n; i++) Tcl_ListObjAppendElement(NULL, r, Tcl_NewStringObj(d->f[i].name, d->f[i].len));
+        break;
+    default:
+        if (objc != 3) { Tcl_WrongNumArgs(interp, 2, objv, "value"); return TCL_ERROR; }
+        Tcl_SetObjResult(interp, Tcl_NewWideIntObj(jt_rec_of(NULL, objv[2], d) != NULL));
+        return TCL_OK;
+    }
+    if (!r) return TCL_ERROR;
+    Tcl_SetObjResult(interp, r);
+    Tcl_DecrRefCount(r);
+    return TCL_OK;
+}
+/* ::jtmir::record NAME SIGNATURE: create the command (lib/record.tcl) */
+static int jt_rec_mkcmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
+    const JtRecDef *d;
+    (void)cd;
+    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "name signature"); return TCL_ERROR; }
+    if (!(d = jt_rec_def(Tcl_GetString(objv[2])))) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("bad record signature", -1));
+        return TCL_ERROR;
+    }
+    Tcl_CreateObjCommand2(interp, Tcl_GetString(objv[1]), jt_rec_cmd, (void *)d, NULL);
+    return TCL_OK;
+}
+JT_FN void jt_rec_init(Tcl_Interp *interp) {
+    if (!Tcl_GetObjType("tjit.record")) Tcl_RegisterObjType(&jt_rec_objtype);
+    jt_rectp = Tcl_GetObjType("tjit.record");
+    Tcl_CreateObjCommand2(interp, "::jtmir::record", jt_rec_mkcmd, NULL, NULL);
+}
+
 /* ---- sockets: ::tjit::net (design.md §55) ----
  *
  *   recv CHAN VARNAME OFFSET LENGTH ?-peek? ?-dontwait? ?-grow?

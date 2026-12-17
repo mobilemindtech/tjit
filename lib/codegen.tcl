@@ -35,6 +35,7 @@ namespace eval ::tjit::codegen {
         print 7 punct 8 space 9 upper 10 wordchar 11 word 11 xdigit 12}
     variable lits {}      ;# module literal table: text -> index
     variable ulits {}     ;# constant unicode arrays: text -> index
+    variable recs {}      ;# record definitions of the module (§60): name -> index
 }
 
 namespace eval ::tjit::codegen {
@@ -48,6 +49,7 @@ proc ::tjit::codegen::ctype {t} {
         double { return double }
         obj - string - list - dict { return "Tcl_Obj *" }
     }
+    if {[string match ::* $t]} { return "Tcl_Obj *" }    ;# a record (§60)
     error "no C type for $t"
 }
 proc ::tjit::codegen::vk {t} { ::tjit::analyze::vtype $t }
@@ -86,6 +88,13 @@ proc ::tjit::codegen::lit {text} {
     variable lits
     if {![dict exists $lits $text]} { dict set lits $text [dict size $lits] }
     return "jt_lit\[[dict get $lits $text]\]"
+}
+
+# the definition (JtRecDef *) of a record type (§60)
+proc ::tjit::codegen::rd {name} {
+    variable recs
+    if {![dict exists $recs $name]} { dict set recs $name [dict size $recs] }
+    return "jt_rd\[[dict get $recs $name]\]"
 }
 
 # static Tcl_UniChar array for a constant string: {name length}
@@ -475,6 +484,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     set ret [dict get $info ret]
     set rk [vk $ret]
     variable curRk $rk
+    variable curRet $ret
     set abn [dict get $info abn]
     set localT [dict get $info localT]
     variable curLocalT $localT
@@ -534,6 +544,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         # values that alias a variable about to change are materialized first
         set keep [expr {$n - [Pops $op $a $stack $fe $stepOf $pc $calls]}]
         if {$op ne "invokeStk" && [dict exists $calls $pc] && [lindex [dict get $calls $pc] 0] eq "builtin"} { set op fallback }
+        if {$op ne "invokeStk" && [lindex [dict getdef $calls $pc {}] 0] eq "rec"} { set op recop }
         if {[lindex [dict getdef $calls $pc {}] 0] eq "lsetvar"} { set op lsetvar }
         set lv [::tjit::analyze::LinkVarOf $op $a]
         if {$op in {variable upvar nsupvar} || ($lv ne "" && [dict get $localT $lv] in {link larray})
@@ -562,6 +573,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 }
             }
             expandStart - expandStkTop { }
+            recop { append c [RecC $pc [dict get $calls $pc] $a $stack] }
             regexp {
                 append c [Hz $pc [list [OE $k2 $sec] [OE $k1 $top]]]
                 lassign [Obj $k2 $sec] pre po post
@@ -896,6 +908,9 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     append c "    if (_c == 4) \{ Tcl_DecrRefCount(_v); $dr [Goto $pout [dict get $e continue]] \}\n"
                 } elseif {[lindex $rg 0] eq "catch"} {
                     append c "    if (_c == 3 || _c == 4) \{ _jtcode = _c; Tcl_SetObjResult(interp, _v); Tcl_DecrRefCount(_v); goto C_$curCatch; \}\n"
+                }
+                if {[string match ::* $ret]} {
+                    append c "    if (_c == 2 && !JT_REC(_v, [rd $ret])) \{ Tcl_DecrRefCount(_v); goto [label E_out]; \}\n"
                 }
                 switch -- $rk {
                     obj { append c "    if (_c == 2) \{ *rv = _v; goto [label Q_ok]; \}\n" }
@@ -1386,6 +1401,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 switch -- [lindex $res 0] {
                     mathfunc { append c [Mathfunc [lindex $res 1] $argv $base] }
                     vec { append c [VecC $res $argv $base $P] }
+                    rec { append c [RecNewC $res $argv $base] }
                     net { append c [NetC $res $argv $base $P] }
                     ffi { append c [FfiC $res $argv $base] }
                     call { append c [Call [lindex $res 1] $argv $base $infos $procs "" [lindex $res 2]] }
@@ -1410,7 +1426,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 }
                 # binary scan runs no Tcl code: only its operands may have
                 # changed representation (the data becomes a byte array)
-                set noTcl [expr {[lindex $res 0] in {mathfunc ffi}
+                set noTcl [expr {[lindex $res 0] in {mathfunc ffi rec}
                     || ([lindex $res 0] eq "vec" && ([llength $res] < 3 || [dict get $localT [lindex $res 2]] ne "link"))
                     || ([lindex $res 0] eq "net" && [lindex $res 1] eq "recv" && [dict get $localT [lindex $res 3]] ne "link")
                     || ([lindex $res 0] eq "escape" && [lindex $res 2 0] eq "cmd" && [dict get [lindex $res 2] cmd] eq "binscan")}]
@@ -1549,6 +1565,12 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 # a bytes parameter must hold bytes (characters up to \xFF)
                 dict set labels E_out 1
                 append cc "  if (!jt_isbytes(interp, v$k)) goto E_out;\n"
+            }
+            set pt [dict get [lindex [dict get $P sig params] $k] type]
+            if {[string match ::* $pt]} {
+                # a record parameter (§60): converted, whoever calls
+                dict set labels E_out 1
+                append cc "  if (!JT_REC(v$k, [rd $pt])) goto E_out;\n"
             }
             append cc [RefreshVar $k]
         } elseif {[dict get $localT $k] eq "num"} {
@@ -1960,6 +1982,7 @@ proc ::tjit::codegen::Pops {op a stack fe stepOf pc {calls {}}} {
         return [lindex [dict get $calls $pc] 3]
     }
     if {[lindex [dict getdef $calls $pc {}] 0] eq "lsetvar"} { return 3 }
+    if {$op ne "invokeStk" && [lindex [dict getdef $calls $pc {}] 0] eq "rec"} { return [lindex [dict get $calls $pc] 2] }
     switch -- $op {
         tryCvtToBoolean - existScalar - unsetScalar - arrayExistsImm - arrayMakeImm
             - currentNamespace - beginCatch - endCatch - pushResult - pushReturnCode - infoLevelNumber
@@ -2347,6 +2370,16 @@ proc ::tjit::codegen::AbnOut {rcv} {
 }
 
 proc ::tjit::codegen::Done {k v rk} {
+    variable curRet
+    if {[string match ::* $curRet] && [A $v rec] ne $curRet} {
+        # declared to return a record (§60): converted
+        lassign [Obj $k $v] pre o post
+        set c "  \{ ${pre}int _ok = JT_REC($o, [rd $curRet]) != NULL;$post if (!_ok) goto [label E_out]; \}\n"
+        return $c[Done1 $k $v $rk]
+    }
+    Done1 $k $v $rk
+}
+proc ::tjit::codegen::Done1 {k v rk} {
     if {$rk eq "void"} {
         label Q_ok
         return "  [string trim [Drops [list $k $v]]] goto Q_ok;\n"
@@ -3951,7 +3984,7 @@ proc ::tjit::codegen::entry {i P ret} {
 
 # procs: fq -> P (with idx); infos: fq -> analysis
 proc ::tjit::codegen::module {procs infos} {
-    variable lits {}; variable ulits {}; variable inlineMode
+    variable lits {}; variable ulits {}; variable recs {}; variable inlineMode
     variable profSites {}; variable profN 0
     # specialized variants (analysis Specialize): only the typed C function
     dict for {name info} $infos {
@@ -4015,7 +4048,12 @@ proc ::tjit::codegen::module {procs infos} {
     # literal table (filled while generating the bodies)
     set nl [dict size $lits]
     set h "/* generated by tjit */\nstatic Tcl_Obj *jt_lit\[[expr {max($nl,1)}]\];\nstatic int jt_inited;\n"
+    if {[dict size $recs]} { append h "static const JtRecDef *jt_rd\[[dict size $recs]\];\n" }
     append h "static void jt_init(void) {\n"
+    if {[dict size $recs]} { append h "  jt_rectp = Tcl_GetObjType(\"tjit.record\");\n" }
+    dict for {name idx} $recs {
+        append h "  jt_rd\[$idx\] = jt_rec_def([cstr [::tjit::rec::Signature $name]]);\n"
+    }
     dict for {text idx} $lits {
         append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [TclUtf $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"
     }
@@ -4432,5 +4470,180 @@ proc ::tjit::codegen::VecC {res argv base P} {
     }
     append c "\n    $post if (_rc != TCL_OK) goto $E_out;$drops \}\n"
     append c [RefreshVar $vv]
+    return $c
+}
+
+# ---------------------------------------------------------------- records (§60)
+#
+# The forms of analysis RecGet/RecSet.  JT_REC checks that the value still
+# has the record's representation (a command of Tcl that used it as a dict
+# or a list changes it) and converts it back if not; the fields are then
+# loads and stores.
+
+# a value for a field of type t, in {pre var post}: pre declares var, a
+# number, or an object with a reference of its own; post frees the boxes.
+# fail: what to do before leaving on an error
+proc ::tjit::codegen::RecVal {k v t {fail ""}} {
+    set E_out [label E_out]
+    if {$t in {int double bool}} {
+        set ct [expr {$t eq "double" ? "double" : "Tcl_WideInt"}]
+        switch -- [K $v] {
+            int - double { return [list "$ct _x = [coerce [E $k $v] [K $v] $t]; " _x ""] }
+            num {
+                lassign [NumSlot $k] nt ni nd
+                return [list [switch -- $t {
+                    int    { set _ "Tcl_WideInt _x; if (jt_num_int(interp, $nt, $ni, $nd, &_x) != TCL_OK) \{ ${fail}goto $E_out; \} " }
+                    double { set _ "double _x = [AsDouble $nt $ni $nd]; " }
+                    bool   { set _ "Tcl_WideInt _x = ($nt ? $nd != 0.0 : $ni != 0); " }
+                }] _x ""]
+            }
+        }
+        lassign [Obj $k $v] p1 o p2
+        set get [switch -- $t {
+            int    { set _ "Tcl_WideInt _x; int _rx = Tcl_GetWideIntFromObj(interp, $o, &_x);" }
+            double { set _ "double _x; int _rx = Tcl_GetDoubleFromObj(interp, $o, &_x);" }
+            bool   { set _ "Tcl_WideInt _x; int _b, _rx = JT_GETBOOL(interp, $o, &_b); _x = _b;" }
+        }]
+        return [list "$p1[ProfKind conv $o]$get$p2 if (_rx != TCL_OK) \{ ${fail}goto $E_out; \} " _x ""]
+    }
+    lassign [Obj $k $v] p1 o p2
+    set pre "${p1}Tcl_Obj *_x = $o; "
+    if {[string match ::* $t] && [A $v rec] ne $t} {
+        append pre "if (!JT_REC(_x, [rd $t])) \{$p2 ${fail}goto $E_out; \} "
+    }
+    list "${pre}Tcl_IncrRefCount(_x); " _x $p2
+}
+# slot member of a field type
+proc ::tjit::codegen::RecMem {t} { dict getdef {int w bool w double d} $t o }
+
+# the record types along a path of field indexes, the record R's first
+proc ::tjit::codegen::RecTypes {R path} {
+    set ts [list $R]
+    foreach i [lrange $path 0 end-1] { lappend ts [lindex [dict get $::tjit::rec::records [lindex $ts end]] $i 1] }
+    return $ts
+}
+
+proc ::tjit::codegen::RecC {pc res a stack} {
+    set E_out [label E_out]
+    lassign $res - form npop R
+    set n [llength $stack]
+    set base [expr {$n - $npop}]
+    set words [Top $stack $npop]
+    set drops [Drops $words]
+    switch -- $form {
+        true - false { return "  $drops [slot $base int] = [expr {$form eq "true"}];\n" }
+        get {
+            lassign $res - - - - path t
+            set o [E {*}[lrange $words 0 1]]
+            set c [Hz $pc [list $o]]
+            append c "  \{ Tcl_Obj *_o = $o; JtRec *_r = JT_REC(_o, [rd $R]); if (!_r) goto $E_out;"
+            foreach i [lrange $path 0 end-1] rt [lrange [RecTypes $R $path] 1 end] {
+                append c " _o = _r->f\[$i\].o; _r = JT_REC(_o, [rd $rt]); if (!_r) goto $E_out;"
+            }
+            set f "_r->f\[[lindex $path end]\].[RecMem $t]"
+            switch -- $t {
+                int - bool { append c " [slot $base int] = $f;$drops \}\n" }
+                double { append c " [slot $base double] = $f;$drops \}\n" }
+                default { append c " _o = $f; Tcl_IncrRefCount(_o);$drops [slot $base obj] = _o; \}\n" }
+            }
+            return "$c[RefreshFor]"
+        }
+        getk - existsk {
+            set nk [lindex $res 4]
+            set o [E {*}[lrange $words 0 1]]
+            lassign [RecKeys [lrange $words 2 [expr {2 * $nk + 1}]]] pre post
+            set c [Hz $pc [lmap {k v} $words {OE $k $v}]]
+            append c "  \{ Tcl_Obj *_k\[$nk\]; $pre"
+            if {$form eq "getk"} {
+                append c "Tcl_Obj *_o = jt_rec_getk(interp, $o, [rd $R], $nk, _k, NULL);$post if (!_o) goto $E_out;$drops [slot $base obj] = _o; \}\n"
+            } else {
+                append c "int _e; jt_rec_getk(interp, $o, [rd $R], $nk, _k, &_e);$post$drops [slot $base int] = _e; \}\n"
+            }
+            return "$c[RefreshFor]"
+        }
+    }
+    # on a variable: the operand of the opcode
+    set v [lindex $a end]
+    switch -- $form {
+        set {
+            lassign $res - - - - path t
+            lassign [RecVal {*}[lrange $words end-1 end] $t] pre x post
+            set undo [expr {[RecMem $t] eq "o" ? "Tcl_DecrRefCount(_x); " : ""}]
+            set c "  \{ $pre$post JtRec *_r = JT_REC_W(v$v, [rd $R]); if (!_r) \{ ${undo}goto $E_out; \}"
+            foreach i [lrange $path 0 end-1] rt [lrange [RecTypes $R $path] 1 end] {
+                append c " _r = JT_REC_W(_r->f\[$i\].o, [rd $rt]); if (!_r) \{ ${undo}goto $E_out; \}"
+            }
+            set f "_r->f\[[lindex $path end]\].[RecMem $t]"
+            if {$undo ne ""} { append c " Tcl_Obj *_q = $f; $f = _x; Tcl_DecrRefCount(_q);" } else { append c " $f = _x;" }
+            append c "$drops \}\n"
+        }
+        incr {
+            lassign $res - - - - path amt
+            set c "  \{ JtRec *_r = JT_REC_W(v$v, [rd $R]); if (!_r) goto $E_out;"
+            foreach i [lrange $path 0 end-1] rt [lrange [RecTypes $R $path] 1 end] {
+                append c " _r = JT_REC_W(_r->f\[$i\].o, [rd $rt]); if (!_r) goto $E_out;"
+            }
+            set f "_r->f\[[lindex $path end]\].w"
+            append c " JT_ADD($f, $f, [clit int $amt], [label E_ovf]);$drops \}\n"
+        }
+        opk {
+            lassign $res - - - - nk hasv dop
+            lassign [RecKeys [lrange $words 0 [expr {2 * $nk - 1}]]] pre post
+            set vo NULL
+            if {$hasv} {
+                lassign [Obj {*}[lrange $words end-1 end]] p1 vo p2
+                append pre $p1; append post $p2
+            }
+            set amt [expr {$dop eq "JT_DICT_INCR" ? [clit int [lindex $a 0]] : 0}]
+            set c "  \{ Tcl_Obj *_k\[$nk\]; ${pre}int _rc = jt_rec_opv(interp, &v$v, [rd $R], $dop, $nk, _k, $vo, $amt);$post if (_rc != TCL_OK) goto $E_out;$drops \}\n"
+        }
+    }
+    # values the operation may have converted: cached variables among them
+    return "[Hz $pc [lmap {k w} $words {OE $k $w}]]$c[RefreshVar $v][RefreshFor]"
+}
+# the keys (k v ...) into _k[]: {pre post}
+proc ::tjit::codegen::RecKeys {kvs} {
+    set pre ""; set post ""; set j -1
+    foreach {k v} $kvs {
+        lassign [Obj $k $v] p1 o p2
+        append pre "${p1}_k\[[incr j]\] = $o; "; append post $p2
+    }
+    list $pre $post
+}
+
+# NAME new ?field value ...? ({rec new R ORDER}: the argument of each
+# field) and NAME from VALUE; argv the words after the command name
+proc ::tjit::codegen::RecNewC {res argv base} {
+    lassign $res - form R order
+    set E_out [label E_out]
+    set drops [Drops [concat {*}$argv]]
+    set d [rd $R]
+    if {$form eq "from"} {
+        lassign [Obj {*}[lindex $argv 1]] pre o post
+        return "  \{ ${pre}Tcl_Obj *_o = jt_rec_from(interp, $o, $d);$post if (!_o) goto $E_out;$drops [slot $base obj] = _o; \}\n"
+    }
+    # the fields not set yet are NULL or 0: jt_rec_drop frees the others
+    set c "  \{ JtRec *_r = jt_rec_alloc($d); Tcl_Obj *_o;\n"
+    set i -1
+    foreach f [dict get $::tjit::rec::records $R] at $order {
+        incr i
+        set t [lindex $f 1]
+        if {$at eq ""} {
+            # the default: a literal
+            set v [::tjit::analyze::V obj text [lindex $f 3]]
+            if {$t in {int double}} {
+                append c "    _r->f\[$i\].[RecMem $t] = [clit $t [lindex $f 3]];\n"; continue
+            } elseif {$t eq "bool"} {
+                append c "    _r->f\[$i\].w = [expr {bool([lindex $f 3])}];\n"; continue
+            }
+            set k 0
+        } else {
+            # argv counts from the subcommand
+            lassign [lindex $argv $at] k v
+        }
+        lassign [RecVal $k $v $t "jt_rec_drop(_r); "] pre x post
+        append c "    \{ ${pre}_r->f\[$i\].[RecMem $t] = $x;$post \}\n"
+    }
+    append c "    _o = jt_rec_obj(_r); Tcl_IncrRefCount(_o);$drops [slot $base obj] = _o; \}\n"
     return $c
 }

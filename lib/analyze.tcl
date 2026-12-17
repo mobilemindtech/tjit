@@ -16,6 +16,8 @@
 #   text  the literal's source text (constants)
 #   src   local variable index: the value is a *borrowed alias* of that
 #         variable (loaded and not modified since); obj only
+#   rec   full name of a record type (§60): the value is a record of it,
+#         or a dict of exactly its fields; obj only
 #
 # Every local has ONE kind for the whole proc: int, double, char or obj.
 # char and obj may share a variable (it becomes obj); numbers never mix with
@@ -615,7 +617,7 @@ proc ::tjit::analyze::join {P pc a b what} {
         return [V junk]
     }
     set attrs {}
-    foreach key {text src} {
+    foreach key {text src rec} {
         if {[HasA $a $key] && [HasA $b $key] && [A $a $key] eq [A $b $key]} { dict set attrs $key [A $a $key] }
     }
     return [list $ka $attrs]
@@ -683,7 +685,7 @@ proc ::tjit::analyze::vtype {t} {
     switch -- $t {
         bool { return int }
         string - bytes - list - dict - obj { return obj }
-        default { return $t }
+        default { return [expr {[string match ::* $t] ? "obj" : $t}] }
     }
 }
 
@@ -763,6 +765,11 @@ proc ::tjit::analyze::resolve {P pc name registry argv} {
                 # set/push on a qualified variable: the command, in Tcl
                 if {![string match *::* $vn]} { return [list vec $vsub] }
             }
+            # the constructors of a record (§60)
+            if {[dict exists $::tjit::rec::records [namespace origin $c]] && [llength $argv]
+                    && [HasA [lindex $argv 0] text] && [A [lindex $argv 0] text] in {new from}} {
+                return [list rec [A [lindex $argv 0] text] [namespace origin $c] $c]
+            }
             # tjit::net (§55): direct C calls to libjtmir's functions
             if {[regexp {^::tjit::net::(recv|send|sendall|sendfile)$} [namespace origin $c] -> nsub]} {
                 set nres [NetForm $nsub $argv]
@@ -792,6 +799,7 @@ proc ::tjit::analyze::Frameless {cands argv} {
     set fq ""
     foreach c $cands { if {[llength [info commands $c]]} { set fq [namespace origin $c]; break } }
     if {$fq eq ""} { return "" }
+    if {[dict exists $::tjit::rec::records $fq]} { return $fq }
     set sub [expr {[llength $argv] && [HasA [lindex $argv 0] text] ? [A [lindex $argv 0] text] : "?"}]
     set lit [lmap a $argv {expr {[HasA $a text] ? [A $a text] : "?"}}]
     switch -glob -- $fq {
@@ -1040,6 +1048,15 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
     set exits {}; set abn {}
     set nullable {}; set checks {}  ;# locals that may be unset; reads that check
     set unlinked {}                 ;# accesses to a link that may not be linked yet
+    # records (§60): variable -> the record type of every value it is given,
+    # or * (others too); kept between the rounds, as localT is
+    variable recTs; variable curRec; variable recErrs {}
+    set recKey [dict getdef $P variant [dict get $P fq]]
+    set curRec [dict getdef $recTs $recKey {}]
+    for {set i 0} {$i < $nparams} {incr i} {
+        set pt [dict get [lindex [dict get $P sig params] $i] type]
+        if {![dict exists $curRec $i]} { dict set curRec $i [expr {[string match ::* $pt] ? $pt : "*"}] }
+    }
     set iters {}                    ;# temporaries holding a dict for iteration
     set mirrors {}                  ;# pc -> {locals {v ..} links {v ..}} (Mirrors)
     set changed 0
@@ -1059,9 +1076,16 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
             needStr $P $pc [lindex $stack end-1] "value of lset"
             if {[K [lindex $stack end-2]] ne "int"} { needStr $P $pc [lindex $stack end-2] "index of lset" }
             dict set calls $pc [list lsetvar $v]
+            SetRec changed $v *
             set stack [unalias [lrange $stack 0 end-3] $v]
             lappend stack [V obj src $v]
             set op lsetvar
+        } elseif {$op in {dictGet dictExists dictGetDef} && [set ro [RecGet $pc $op $a $stack]] ne ""} {
+            # a field of a record (§60)
+            dict set calls $pc [lindex $ro 0]
+            set stack [lrange $stack 0 end-[lindex $ro 0 2]]
+            lappend stack [lindex $ro 1]
+            set op fallback
         } elseif {$op ni $ops && [set fb [Fallback $op $a]] ne ""} {
             lassign $fb npop fcmd frt
             Strict $P $pc "\"$op\" (no C translation yet, runs $fcmd)"
@@ -1193,15 +1217,16 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     # may be unset here: checked at run time, as Tcl does
                     dict set nullable $v 1
                     dict set checks $pc 1
-                    if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj }
+                    if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj "" }
                 }
                 set t [dict get $localT $v]
-                lappend stack [expr {$t eq "obj" ? [V obj src $v] : [V $t]}]
+                set R [RecVar $v]
+                lappend stack [expr {$t ne "obj" ? [V $t] : $R ne "" ? [V obj src $v rec $R] : [V obj src $v]}]
             }
             storeScalar {
                 set v [lindex $a 0]
                 set t [needStr $P $pc $top "assignment to \"[VarName $P $v]\""]
-                SetVar $P $pc localT changed $v $t
+                SetVar $P $pc localT changed $v $t [expr {[HasA $top rec] ? [A $top rec] : "*"}]
                 dict set assigned $v 1
                 set stack [unalias $stack $v]
             }
@@ -1218,6 +1243,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 # incr of a variable that may be unset: starts from 0 if it is
                 if {![dict exists $assigned $v]} { dict set incrInit $pc 1; dict set nullable $v 1 }
                 if {$vt eq "none"} { SetVar $P $pc localT changed $v int }
+                SetRec changed $v *
                 dict set assigned $v 1
                 set stack [unalias $stack $v]
                 lappend stack [V int]
@@ -1292,10 +1318,18 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 set what "dict [string tolower [string range $op 4 end-[expr {$op eq "dictIncrImm" ? 3 : 0}]]]"
                 if {[dict get $localT $v] eq "larray"} { Err $P $pc "$what on an array (a dict is a scalar value)" }
                 if {$m} { foreach w [lrange $stack end-[expr {$m - 1}] end] { needStr $P $pc $w $what } }
+                set words [expr {$m ? [lrange $stack end-[expr {$m - 1}] end] : {}}]
                 set stack [lrange $stack 0 end-$m]
+                set R [RecVar $v]
                 if {[dict get $localT $v] eq "link"} {
                     NeedLinked $P $pc $localT $assigned $v
                     lappend stack [V obj]
+                } elseif {$R ne "" && [dict exists $assigned $v]} {
+                    # a field of a record (§60): the variable stays one
+                    dict set calls $pc [RecSet $pc $op $a $R $words $what]
+                    SetVar $P $pc localT changed $v obj $R
+                    set stack [unalias $stack $v]
+                    lappend stack [V obj src $v rec $R]
                 } else {
                     SetVar $P $pc localT changed $v obj
                     if {![dict exists $assigned $v]} { dict set nullable $v 1 }
@@ -1403,7 +1437,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 dict set nullable $v 1
                 dict unset assigned $v
                 set stack [unalias $stack $v]
-                if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj }
+                if {[dict get $localT $v] eq "none"} { SetVar $P $pc localT changed $v obj "" }
             }
             pop { set stack [lrange $stack 0 end-1] }
             dup { lappend stack $top }
@@ -1787,6 +1821,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     set words [lrange $stack end-[expr {$n-1}] end]
                     set stack [lrange $stack 0 end-$n]
                 }
+                set newRec ""
                 set cmd [lindex $words 0]
                 if {[K $cmd] eq "obj" && [HasA $cmd text] && [A $cmd text] in {upvar ::upvar}} {
                     # upvar ?level? other my ...: Tcl compiles it only with a literal level
@@ -1827,6 +1862,21 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     lappend stack [V obj]
                 } elseif {[K $cmd] eq "obj" && [HasA $cmd text]} {
                     set res [resolve $P $pc [A $cmd text] $registry [lrange $words 1 end]]
+                    # NAME new / NAME from (§60): built here, or by the command
+                    # when the fields are only known at run time
+                    if {[lindex $res 0] eq "rec"} {
+                        set newRec [lindex $res 2]
+                        set rargv [lrange $words 2 end]
+                        if {[lindex $res 1] eq "from"} {
+                            if {[llength $rargv] != 1} { Err $P $pc "wrong # args: should be \"$newRec from dict\"" }
+                            needStr $P $pc [lindex $rargv 0] "$newRec from"
+                            set res [list rec from $newRec]
+                        } elseif {[set rn [RecNew $P $pc $newRec $rargv]] ne ""} {
+                            set res $rn
+                        } else {
+                            set res [list escape [A $cmd text] "" $newRec]
+                        }
+                    }
                 } else {
                     needStr $P $pc $cmd "command name"
                     Strict $P $pc "call of a computed command"
@@ -2081,9 +2131,13 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                             int - bool { lappend stack [V int] }
                             double { lappend stack [V double] }
                             char { lappend stack [V char] }
-                            default { lappend stack [V obj] }
+                            default {
+                                if {[string match ::* $rt]} { set newRec $rt }
+                                lappend stack [expr {$newRec ne "" ? [V obj rec $newRec] : [V obj]}]
+                            }
                         }
                     }
+                    rec { lappend stack [V obj rec $newRec] }
                 }
             }
             default {
@@ -2128,10 +2182,11 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
             }
         }
     }
+    dict set recTs $recKey $curRec
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
         nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked iters $iters \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe \
-        exits $exits abn $abn preds $preds
+        exits $exits abn $abn preds $preds recT $curRec recErrs $recErrs
 }
 
 # a direct call of tgt, which may end with other codes than ok and error
@@ -2164,11 +2219,161 @@ proc ::tjit::analyze::CalleeExits {P pc tgt} {
     }
 }
 
-proc ::tjit::analyze::SetVar {P pc localTVar changedVar v t} {
+# the variable v gets a value of kind t; rec: a record of that type (§60),
+# * any other value, "" no value yet
+proc ::tjit::analyze::SetVar {P pc localTVar changedVar v t {rec *}} {
     upvar 1 $localTVar localT $changedVar changed
+    # a temporary of Tcl's compiler has no name: `dict merge $p ...` builds
+    # its result, a dict with any keys, in one that starts as $p
+    if {$rec ne "" && [VarName $P $v] eq ""} { set rec * }
+    if {$t ne "none"} { SetRec changed $v $rec }
     set old [dict get $localT $v]
     set new [joinVar $P $pc $old $t [VarName $P $v]]
     if {$new ne $old} { dict set localT $v $new; set changed 1 }
+}
+
+# ---------------------------------------------------------------- records (§60)
+#
+# Values known to be of a record type (attr rec: parameters and results
+# declared with it, its constructors, its record fields) have their fields
+# accessed directly: `dict get`, `dict exists`, `dict getdef` on the value,
+# `dict set`, `dict incr`, `dict lappend`, `dict append` on a variable that
+# only ever holds records of one type.  In calls: {rec FORM NPOP RECORD ...}
+#   get PATH TYPE       the field at PATH, the field indexes from the record
+#   getk NK             dict get with keys known at run time, or going on
+#                       into a dict field (jt_rec_getk)
+#   existsk NK          the same, dict exists
+#   true, false         dict exists, known here
+#   set PATH TYPE       dict set of a field
+#   incr PATH AMOUNT    dict incr of an int field
+#   opk NK HASVALUE OP  jt_rec_opv
+# An error of use (a field the record does not have) is only an error if
+# the variable is still of that type at the end: recErrs, raised by Module.
+
+proc ::tjit::analyze::SetRec {changedVar v rec} {
+    upvar 1 $changedVar changed
+    variable curRec
+    if {$rec eq ""} return
+    set old [dict getdef $curRec $v ""]
+    if {$old eq $rec || $old eq "*"} return
+    dict set curRec $v [expr {$old eq "" ? $rec : "*"}]
+    set changed 1
+}
+# the record type of variable v, or ""
+proc ::tjit::analyze::RecVar {v} {
+    variable curRec
+    set r [dict getdef $curRec $v ""]
+    expr {$r eq "*" ? "" : $r}
+}
+proc ::tjit::analyze::RecErr {pc msg} {
+    variable recErrs
+    if {![dict exists $recErrs $pc]} { dict set recErrs $pc $msg }
+}
+# the fields that keys (abstract values) name from record R:
+#   {ok PATH TYPE} | {run} (known at run time) | {bad RECORD FIELD}
+proc ::tjit::analyze::RecPath {R keys} {
+    set path {}; set t $R
+    foreach k $keys {
+        if {![string match ::* $t] || ![HasA $k text]} { return run }
+        set f [::tjit::rec::Field $t [A $k text]]
+        if {$f eq ""} { return [list bad $t [A $k text]] }
+        lappend path [lindex $f 0]
+        set t [lindex $f 1]
+    }
+    list ok $path $t
+}
+# the value of a field of type t
+proc ::tjit::analyze::RecValue {t} {
+    switch -glob -- $t {
+        int - bool { V int }
+        double { V double }
+        ::* { V obj rec $t }
+        default { V obj }
+    }
+}
+# dict get/exists/getdef on a record: {CALLS VALUE}, or "" if it is not one
+proc ::tjit::analyze::RecGet {pc op a stack} {
+    set nk [lindex $a 0]
+    set def [expr {$op eq "dictGetDef"}]
+    set n [expr {$nk + 1 + $def}]
+    if {$nk < 1 || [llength $stack] < $n} { return "" }
+    set words [lrange $stack end-[expr {$n - 1}] end]
+    set o [lindex $words 0]
+    if {[K $o] ne "obj" || ![HasA $o rec]} { return "" }
+    foreach w $words { if {[K $w] ni {int double num char obj}} { return "" } }
+    set R [A $o rec]
+    set p [RecPath $R [lrange $words 1 $nk]]
+    set what [dict get {dictGet "dict get" dictExists "dict exists" dictGetDef "dict getdef"} $op]
+    switch -- [lindex $p 0] {
+        ok {
+            if {$op eq "dictExists"} { return [list [list rec true $n] [V int]] }
+            lassign $p - path t
+            return [list [list rec get $n $R $path $t] [RecValue $t]]
+        }
+        bad {
+            if {$op eq "dictExists"} { return [list [list rec false $n] [V int]] }
+            if {$def} { return "" }
+            RecErr $pc "$what: record [lindex $p 1] has no field \"[lindex $p 2]\""
+            return [list [list rec getk $n $R $nk] [V obj]]
+        }
+    }
+    switch -- $op {
+        dictGet { list [list rec getk $n $R $nk] [V obj] }
+        dictExists { list [list rec existsk $n $R $nk] [V int] }
+        default { return "" }
+    }
+}
+# a dict opcode on a variable that holds a record R: its calls entry;
+# words: the keys (and the value)
+proc ::tjit::analyze::RecSet {pc op a R words what} {
+    set n [llength $words]
+    set nk [expr {$op eq "dictSet" ? [lindex $a 0] : 1}]
+    if {$op eq "dictUnset"} {
+        RecErr $pc "$what on a record $R: its fields are fixed (use a dict)"
+        return [list rec false $n]
+    }
+    set dop [dict get {dictSet JT_DICT_SET dictIncrImm JT_DICT_INCR dictLappend JT_DICT_LAPPEND dictAppend JT_DICT_APPEND} $op]
+    set run [list rec opk $n $R $nk [expr {$op ne "dictIncrImm"}] $dop]
+    set p [RecPath $R [lrange $words 0 $nk-1]]
+    if {[lindex $p 0] eq "run"} { return $run }
+    if {[lindex $p 0] eq "bad"} {
+        RecErr $pc "$what: record [lindex $p 1] has no field \"[lindex $p 2]\""
+        return $run
+    }
+    lassign $p - path t
+    set fw "field \"[A [lindex $words $nk-1] text]\" of record $R"
+    if {$op eq "dictSet"} {
+        if {$t eq "int" && [K [lindex $words end]] eq "double"} { RecErr $pc "$what: $fw is int, got double"; return $run }
+        return [list rec set $n $R $path $t]
+    }
+    if {$op eq "dictIncrImm" && $t eq "int"} { return [list rec incr $n $R $path [lindex $a 0]] }
+    if {$t in {double bool} || [string match ::* $t] || ($op ne "dictIncrImm" && $t eq "int")} {
+        RecErr $pc "$what: $fw is [expr {[string match ::* $t] ? "a record $t" : $t}]"
+    }
+    return $run
+}
+# NAME new ?field value ...?: {calls entry} with the argument of each field
+# ("" the default), or "" when the fields are only known at run time
+proc ::tjit::analyze::RecNew {P pc R argv} {
+    if {[llength $argv] % 2} { Err $P $pc "wrong # args: should be \"$R new ?field value ...?\"" }
+    set at {}; set j 0
+    foreach {k v} $argv {
+        if {![HasA $k text]} { return "" }
+        set fn [A $k text]
+        set f [::tjit::rec::Field $R $fn]
+        if {$f eq ""} { Err $P $pc "record $R has no field \"$fn\"" }
+        if {[dict exists $at $fn]} { return "" }
+        if {[lindex $f 1] eq "int" && [K $v] eq "double"} { Err $P $pc "field \"$fn\" of record $R is int, got double" }
+        needStr $P $pc $v "field \"$fn\" of record $R"
+        dict set at $fn [incr j 2]
+    }
+    set order {}
+    foreach f [dict get $::tjit::rec::records $R] {
+        set fn [lindex $f 0]
+        if {![dict exists $at $fn] && ![lindex $f 2]} { Err $P $pc "record $R: missing field \"$fn\"" }
+        lappend order [dict getdef $at $fn ""]
+    }
+    list rec new $R $order
 }
 
 proc ::tjit::analyze::MarkU {ucacheVar v} {
@@ -2266,7 +2471,7 @@ proc ::tjit::analyze::CallType {P pc target argv registry retTypes} {
         void { return [V obj text ""] }
         bool { return [V int] }
         string - list - dict { return [V obj] }
-        default { return [V $rt] }
+        default { return [expr {[string match ::* $rt] ? [V obj rec $rt] : [V $rt]}] }
     }
 }
 
@@ -2312,6 +2517,7 @@ proc ::tjit::analyze::Module {procs registry} {
     set variantPs {}
     set retTypes {}
     variable exitsOf {}
+    variable recTs {}     ;# proc -> its variables that hold records (§60)
     # procedures of the module whose upvar into the caller's frame names a
     # parameter: callable directly, the variables passed by reference (§48)
     variable refParams {}
@@ -2404,6 +2610,10 @@ proc ::tjit::analyze::Module {procs registry} {
             if {$t eq "none" && [Used $info $v]} {
                 MErr $P "cannot infer the type of variable \"[VarName $P $v]\""
             }
+        }
+        dict for {epc emsg} [dict get $info recErrs] {
+            if {[dict exists $P variant]} { MErr $P $emsg }
+            Err $P $epc $emsg
         }
         set rk [vtype $ret]
         foreach t [dict get $info rets] {

@@ -510,6 +510,41 @@ JT_FN int jt_ffi_at(Tcl_Interp *interp, Tcl_Obj *o, const char *name, int code, 
 JT_FN int jt_ffi_into(Tcl_Interp *interp, Tcl_Obj **vp, const char *name, int code, Tcl_WideInt off, Tcl_WideInt n, void **p);
 JT_FN void jt_vec_oset(Tcl_Obj **vp, const JtVec *v, Tcl_Size i);
 JT_FN void jt_vec_init(Tcl_Interp *interp);
+/* typed records, ::tjit::data::record (design.md §60): a Tcl value, a dict
+ * as a string, whose internal representation is a C array of fields, each
+ * an integer (int, bool), a double or an object.  The type is the one
+ * libjtmir registers as "tjit.record"; definitions (JtRecDef) are unique
+ * per signature in the process, compared by address. */
+enum { JT_R_INT, JT_R_DOUBLE, JT_R_BOOL, JT_R_OBJ };
+typedef struct JtRecField {
+    const char *name; Tcl_Size len;
+    int kind;                       /* JT_R_* */
+    const struct JtRecDef *sub;     /* a record field: its definition */
+    const char *def;                /* default value, or NULL */
+} JtRecField;
+typedef struct JtRecDef { const char *name; int n; JtRecField f[1]; } JtRecDef;
+typedef union JtRecSlot { Tcl_WideInt w; double d; Tcl_Obj *o; } JtRecSlot;
+typedef struct JtRec { const JtRecDef *def; JtRecSlot f[1]; } JtRec;
+JT_FN const JtRecDef *jt_rec_def(const char *sig);
+JT_FN JtRec *jt_rec_of(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d);
+JT_FN Tcl_Obj *jt_rec_from(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d);
+JT_FN JtRec *jt_rec_own(Tcl_Interp *interp, Tcl_Obj **vp, const JtRecDef *d);
+JT_FN JtRec *jt_rec_alloc(const JtRecDef *d);
+JT_FN void jt_rec_drop(JtRec *r);
+JT_FN Tcl_Obj *jt_rec_obj(JtRec *r);
+JT_FN Tcl_Obj *jt_rec_getk(Tcl_Interp *interp, Tcl_Obj *o, const JtRecDef *d, Tcl_Size nk, Tcl_Obj *const *keys, int *exists);
+JT_FN int jt_rec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const JtRecDef *d, int op, Tcl_Size nk, Tcl_Obj *const *keys, Tcl_Obj *val, Tcl_WideInt amt);
+JT_FN void jt_rec_init(Tcl_Interp *interp);
+static const Tcl_ObjType *jt_rectp;   /* per module (jt_init): "tjit.record" */
+static inline void jt_rec_used(void) { (void)jt_rectp; }
+/* inline field access, emitted by codegen RecC: the record of o, a record
+ * of definition d (JT_REC: converted when its representation changed), and
+ * the same to change in place (JT_REC_W: the variable's alone, no string) */
+#define JT_REC_P(o) ((JtRec *)(o)->internalRep.twoPtrValue.ptr1)
+#define JT_REC_IS(o, d) ((o)->typePtr == jt_rectp && JT_REC_P(o)->def == (d))
+#define JT_REC(o, d) (JT_REC_IS(o, d) ? JT_REC_P(o) : jt_rec_of(interp, o, d))
+#define JT_REC_W(v, d) (JT_REC_IS(v, d) && (v)->refCount == 1 && !(v)->bytes ? JT_REC_P(v) : jt_rec_own(interp, &(v), d))
+#define JT_REC_PUT(dst, src) do { Tcl_Obj *_ro = (dst); Tcl_IncrRefCount(src); (dst) = (src); Tcl_DecrRefCount(_ro); } while (0)
 /* tjit::net (design.md §55), called directly from compiled code */
 #define JT_NET_REST (-0x7fffffffffffffffLL - 1)   /* sendall: to the end */
 JT_FN int jt_net_recv(Tcl_Interp *interp, Tcl_Obj **vp, const char *name, Tcl_Obj *chan, Tcl_WideInt off, Tcl_WideInt n, int flags, Tcl_WideInt *res);
