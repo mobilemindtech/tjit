@@ -53,7 +53,8 @@ sendtimeout CHAN ?MS?
   stops reading does not hold the thread for ever. The value is the
   socket's own (`SO_SNDTIMEO`). An event-driven server should not wait at
   all: send with `-dontwait` and keep the rest for the writable event
-  (`examples/httpd.tcl` does).
+  (the [server of tfast](https://github.com/mobilemindtech/tfast/blob/master/http/server.tcl)
+  does).
 
 `CHAN` is a Tcl channel (a socket from `socket`, or any channel with a file
 descriptor) or a file descriptor as an integer. Use these commands instead

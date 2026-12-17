@@ -82,8 +82,9 @@ How to read this table:
 The backend generates the machine code of each C function on its first
 call, not when the module compiles: `tjit::compile` takes a module to MIR,
 and the first call of each function pays for its code generation, which
-grows with the size of the function. In `examples/httpd.tcl` the first
-request of each thread took ~0.5 s to generate the code of its biggest
+grows with the size of the function. In the HTTP [server of
+tfast](https://github.com/mobilemindtech/tfast/blob/master/http/server.tcl)
+the first request of each thread took ~0.5 s to generate the code of its biggest
 procedures; later requests take ~1 ms.
 
 Three things help, the first on by default:
@@ -101,10 +102,10 @@ Three things help, the first on by default:
   calling thread, and are skipped on a [compile cache](writing.md#the-compile-cache) hit.
 
 ```
-$ JT_CONFIG="-background 1" tclsh9.0 examples/httpd.tcl -port 8080
+$ JT_CONFIG="-background 1" tclsh9.0 app.tcl    # an application of tfast
 ```
 
-First request after start (one thread, `examples/httpd.tcl`):
+First request after start (one thread, the same server):
 
 | | first request | later |
 |---|---:|---:|

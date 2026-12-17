@@ -2501,6 +2501,8 @@ atualizados no texto.
 
 ## 58. Um servidor HTTP de exemplo, e o que ele expôs
 
+(O exemplo foi movido para o projeto tfast, onde é `http/server.tcl`.)
+
 `examples/httpd.tcl` (threads orientadas a eventos, buffer e offsets do
 parse em vecs por conexão) foi medido com bombardier e expôs:
 

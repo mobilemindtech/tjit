@@ -69,8 +69,10 @@
   static files with Range and conditional requests, gzip, routes with 404,
   405 and Allow, request helpers (params, cookies, multipart), websockets,
   access log, graceful shutdown; options `-root`, `-app`, `-log`,
-  `-maxconn`, `-maxperip`, `-maxbody`, `-console`, `-grace`. Test suite
-  `httpd`; backlog in `examples/httpd-backlog.md`.
+  `-maxconn`, `-maxperip`, `-maxbody`, `-console`, `-grace`. **Moved** to
+  the web framework [tfast](https://github.com/mobilemindtech/tfast), of
+  which it is now the server (`http/server.tcl`), with its test suite and
+  backlog.
 - **FFI commands in `::tjit::ffi`**: `tjit::clib`, `cfunc`, `cstruct`,
   `cunion`, `ccallback` and `pointer` are now `tjit::ffi::lib`, `func`,
   `struct`, `union`, `callback` and `pointer` (exported, for
