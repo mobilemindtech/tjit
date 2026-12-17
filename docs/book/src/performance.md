@@ -77,6 +77,45 @@ How to read this table:
   procedures in 3–4 s, and loads them from the
   [compile cache](writing.md#the-compile-cache) in 0.9 s on later runs.
 
+## The first call
+
+The backend generates the machine code of each C function on its first
+call, not when the module compiles: `tjit::compile` takes a module to MIR,
+and the first call of each function pays for its code generation, which
+grows with the size of the function. In `examples/httpd.tcl` the first
+request of each thread took ~0.5 s to generate the code of its biggest
+procedures; later requests take ~1 ms.
+
+Three things help, the first on by default:
+
+- **Cold paths** (`-outline 1`): arms of `if` and `switch` that only end in
+  an error, and big arms outside loops, become C functions of their own,
+  generated only if they run. Arms inside loops stay where they are (a call
+  per iteration would cost more than it saves).
+- **Tiers** (`-tierup N`): a module runs as plain Tcl for its first `N`
+  calls; code called a few times is never compiled.
+- **Background compilation** (`-background 1`): the module is compiled, and
+  all its machine code generated, in another thread, while its procs run as
+  plain Tcl; the compiled commands replace them from the event loop when
+  ready. Analysis and C generation (written in Tcl) still run in the
+  calling thread, and are skipped on a [compile cache](writing.md#the-compile-cache) hit.
+
+```
+$ JT_CONFIG="-background 1" tclsh9.0 examples/httpd.tcl -port 8080
+```
+
+First request after start (one thread, `examples/httpd.tcl`):
+
+| | first request | later |
+|---|---:|---:|
+| default | 510–530 ms | ~1 ms |
+| `-background 1` | 5 ms | ~1 ms |
+
+The program needs an event loop (`vwait`, Tk) for the compiled commands
+to be installed; until then the procs stay plain Tcl. While a module runs
+as plain Tcl, its type annotations are not enforced (see
+[`tjit::configure`](reference.md#tjitconfigure)).
+
 ## Profiling
 
 With `tjit::configure -perfmap 1` (or `JT_PERFMAP=1` in the environment),

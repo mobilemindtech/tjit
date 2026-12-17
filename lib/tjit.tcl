@@ -14,8 +14,12 @@
 namespace eval ::tjit {
   variable dir [file dirname [file normalize [info script]]]
   variable registry {}      ;# fq -> dict {sig ns module}
-  variable modules {}       ;# module -> dict {procs {fq ...} state stubs|compiled|interp csrc {} infos {} cdef {}}
-  variable config {-enable 1 -onfail error -opt -O2 -perfmap 0}
+  variable modules {}       ;# module -> dict {procs {fq ...} state stubs|counting|compiling|compiled|interp csrc {} infos {} cdef {} calls N gen N}
+    # -tierup N: a module runs interpreted (tier 0) for its first N calls,
+    # then is compiled; -background 1: compiled (and all its machine code
+    # generated) in another thread while it runs interpreted; -outline:
+    # cold paths in functions of their own (§59)
+  variable config {-enable 1 -onfail error -opt -O2 -perfmap 0 -outline 1 -tierup 0 -background 0}
     # the backend: libjtmir (native/, built on MIR's c2mir), next to this
     # file; without it tjit::procs run interpreted
   variable available [expr {![catch {load [file join $dir libjtmir[info sharedlibextension]] Jtmir}]}]
@@ -55,7 +59,7 @@ proc ::tjit::proc {name arglist args} {
 }
 proc ::tjit::compile {args} {
   if {![llength $args]} { set args [dict keys $::tjit::modules] }
-  foreach m $args { ::tjit::CompileModule $m }
+  foreach m $args { ::tjit::CompileModule $m [dict get $::tjit::config -background] }
 }
 # tjit::tcl ?varNames? script -- run script interpreted.  Inside a tjit::proc
 # the compiler turns it into a call out to Tcl that mirrors the named
@@ -88,6 +92,8 @@ proc ::tjit::configure {args} {
   if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
   foreach {k v} $args {
     if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
+    if {$k in {-outline -background} && ![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
+    if {$k eq "-tierup" && !([string is entier -strict $v] && $v >= 0)} { return -code error "expected a count (integer >= 0) but got \"$v\"" }
     if {$k eq "-perfmap"} {
             # /tmp/perf-PID.map for Linux perf: functions generated from now on
       if {![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
@@ -161,7 +167,7 @@ proc ::tjit::Define {callerNs name arglist args} {
   if {[dict exists $registry $fq]} { InvalidateCallers $fq $module }
   dict set registry $fq [dict create sig $sig ns $ns module $module]
   if {![dict exists $modules $module]} {
-    dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {}]
+    dict set modules $module [dict create procs {} state stubs csrc {} infos {} cdef {} calls 0 gen 0]
   }
   set mprocs [dict get $modules $module procs]
   if {$fq ni $mprocs} { dict set modules $module procs [linsert $mprocs end $fq] }
@@ -239,7 +245,7 @@ proc ::tjit::jit {args} {
     dict for {mod in} $bymod {
       foreach fq $in { JitDefine $fq [dict get $defs $fq] $mod }
       while {[llength $in]} {
-        if {![catch {::tjit::compile $mod} msg]} break
+        if {![catch {CompileModule $mod 0} msg]} break
                 # the proc the compiler names goes back to Tcl; the rest again
         if {[regexp {^tjit::proc (\S+): ([^\n]*)} $msg -> bad why] && $bad in $in} {
           dict set refused $bad $why
@@ -332,7 +338,7 @@ proc ::tjit::OnCommandChange {fq old new op} {
   if {$internal || ![dict exists $registry $fq]} return
   set m [dict get $registry $fq module]
   set sig [dict get $registry $fq sig]
-  set wasStub [expr {[dict get $modules $m state] eq "stubs"}]
+  set wasStub [expr {[dict get $modules $m state] in {stubs counting compiling}}]
   dict unset registry $fq
   dict set modules $m procs [lsearch -all -inline -not -exact [dict get $modules $m procs] $fq]
     # a renamed compiled proc keeps working under its new name, frozen; a
@@ -365,26 +371,77 @@ proc ::tjit::InvalidateCallers {fq {except ""}} {
   }
 }
 
-# Put every proc of the module back to a stub that compiles on first call
+# Put every proc of the module back to a stub that compiles on first call;
+# a background compilation under way is forgotten (gen)
 proc ::tjit::Invalidate {module} {
   variable modules
   dict set modules $module state stubs
   dict set modules $module cdef {}
+  dict set modules $module calls 0
+  dict set modules $module gen [expr {[dict getdef $modules $module gen 0] + 1}]
   foreach fq [dict get $modules $module procs] {
     Install $fq [list ::proc $fq args "tailcall ::tjit::Trigger [list $fq] {*}\$args"]
   }
 }
 
-proc ::tjit::Trigger {fq args} {
+# A proc that has no Tcl form (the command of a C function, whose body calls
+# it directly): its module is always compiled, never run interpreted
+proc ::tjit::Native {fq} {
   variable registry
-  CompileModule [dict get $registry $fq module]
+  if {[dict exists $registry $fq]} { dict set registry $fq native 1 }
+}
+proc ::tjit::Tierable {module} {
+  variable modules; variable registry
+  foreach fq [dict get $modules $module procs] {
+    if {[dict getdef $registry $fq native 0]} { return 0 }
+  }
+  return 1
+}
+
+# The first call of a proc of the module: compile it, or (-tierup) run it
+# interpreted and count the calls, or (-background) compile it in another
+# thread and run it interpreted meanwhile
+proc ::tjit::Trigger {fq args} {
+  variable registry; variable config
+  set m [dict get $registry $fq module]
+  if {[dict get $config -tierup] > 0 && [Tierable $m]} {
+    Tier0 $m counting
+  } else {
+    CompileModule $m [dict get $config -background]
+  }
   tailcall $fq {*}$args
 }
 
-proc ::tjit::CompileModule {module} {
+# Tier 0: the procs of the module as the Tcl procs they stand for; while
+# counting, each call counts (::tjit::Count, first on the body's first line,
+# which keeps the line numbers of errors)
+proc ::tjit::Tier0 {module state} {
+  variable modules; variable registry
+  foreach fq [dict get $modules $module procs] {
+    set sig [dict get $registry $fq sig]
+    set body [dict get $sig body]
+    if {$state eq "counting"} { set body "::tjit::Count [list $module]; $body" }
+    Install $fq [list ::proc $fq [dict get $sig procArgs] $body]
+  }
+  dict set modules $module state $state
+}
+
+proc ::tjit::Count {module} {
+  variable modules; variable config
+  if {![dict exists $modules $module] || [dict get $modules $module state] ne "counting"} return
+  set n [expr {[dict get $modules $module calls] + 1}]
+  dict set modules $module calls $n
+  if {$n >= [dict get $config -tierup]} { CompileModule $module [dict get $config -background] }
+}
+
+# Compile the module now, or with async, in another thread (the procs run
+# interpreted until AsyncDone installs them)
+proc ::tjit::CompileModule {module {async 0}} {
   variable registry; variable modules; variable config; variable dir; variable seq
   if {![dict exists $modules $module]} { return -code error "unknown jit module \"$module\"" }
-  if {[dict get $modules $module state] eq "compiled"} return
+  set state [dict get $modules $module state]
+  if {$async && ![Tierable $module]} { set async 0 }
+  if {$state eq "compiled" || ($async && $state eq "compiling")} return
   set procs {}
   set i 0
   try {
@@ -421,6 +478,22 @@ proc ::tjit::CompileModule {module} {
     dict for {nm inf} $infos {
       if {[dict exists $inf vP]} { dict set names JT[dict get $inf vP idx] $nm }
     }
+    if {$async} {
+      set gen [expr {[dict getdef $modules $module gen 0] + 1}]
+      dict set modules $module gen $gen
+      if {$state ne "counting"} { Tier0 $module compiling }
+      dict set modules $module state compiling
+      dict set modules $module pending [dict create infos $infos procs $procs cdef $cdef \
+              key $key entry $entry deps [expr {$entry eq "" ? $analyze::deps : ""}]]
+      set cb [list ::tjit::AsyncDone $module $gen]
+      set mir [expr {$entry ne "" ? [dict get $entry mir] : ""}]
+      if {$mir ne ""} {
+        jtmir::compile $mir -mir 1 -O $level -names $names -externs [ffi::Externs] -async [linsert $cb end 1]
+      } else {
+        jtmir::compile [dict get $cdef code] -O $level -names $names -externs [ffi::Externs] -async [linsert $cb end 0]
+      }
+      return
+    }
     set h ""
     if {$entry ne "" && [dict get $entry mir] ne ""} {
               # binary MIR from the cache: no C compiler
@@ -432,27 +505,70 @@ proc ::tjit::CompileModule {module} {
       set deps [expr {$entry eq "" ? $analyze::deps : [dict get $entry deps]}]
       CachePut $key [dict create deps $deps infos $infos csrc $csrc mir $mir]
     }
-    dict for {fq P} $procs {
-      Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
-    }
-    jtmir::release $h
+    Installed $module $procs $h $infos $cdef
   } on error {msg opts} {
     if {[dict get $config -onfail] eq "interp"} {
-      puts stderr "tjit: module $module not compiled, running interpreted:\n$msg"
-      foreach fq [dict get $modules $module procs] {
-        set sig [dict get $registry $fq sig]
-        Install $fq [list ::proc $fq [dict get $sig procArgs] [dict get $sig body]]
-      }
-      dict set modules $module state interp
+      Failed $module $msg
       return
     }
     return -options $opts $msg
   }
+}
+
+# The compiled module (handle h) replaces the procs
+proc ::tjit::Installed {module procs h infos cdef} {
+  variable modules
+  dict for {fq P} $procs {
+    Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
+  }
+  jtmir::release $h
   dict set modules $module state compiled
-  dict set modules $module csrc $csrc
   dict set modules $module infos $infos
   dict set modules $module procs_ir $procs
   dict set modules $module cdef $cdef
+  dict unset modules $module pending
+}
+
+proc ::tjit::Failed {module msg} {
+  variable modules
+  puts stderr "tjit: module $module not compiled, running interpreted:\n$msg"
+  Tier0 $module interp
+  dict unset modules $module pending
+}
+
+# A background compilation (CompileModule async) is over: status ok (h, the
+# unit; mir, its binary MIR when compiled from C) or error (h, the message).
+# A module changed since (gen) is compiled again on its next call.
+proc ::tjit::AsyncDone {module gen fromMir status h mir} {
+  variable modules; variable config
+  if {![dict exists $modules $module] || [dict getdef $modules $module gen 0] != $gen
+      || [dict get $modules $module state] ne "compiling"} {
+    if {$status eq "ok"} { jtmir::release $h }
+    return
+  }
+  set p [dict get $modules $module pending]
+  if {$status ne "ok"} {
+    if {$fromMir} {
+      # binary MIR from the cache that did not load: from the C, still in
+      # the background
+      set cb [list ::tjit::AsyncDone $module $gen 0]
+      dict set modules $module pending entry {}
+      jtmir::compile [dict get $p cdef code] -O [string trimleft [dict get $config -opt] -O] \
+              -externs [ffi::Externs] -async $cb
+      return
+    }
+    if {[dict get $config -onfail] eq "interp"} { Failed $module $h; return }
+    # the procs stay interpreted; the error goes to the background handler
+    Tier0 $module interp
+    dict unset modules $module pending
+    return -code error -errorcode {TJIT BACKGROUND} "tjit: module $module not compiled, running interpreted:\n$h"
+  }
+  if {!$fromMir} {
+    set entry [dict get $p entry]
+    set deps [expr {$entry eq "" ? [dict get $p deps] : [dict get $entry deps]}]
+    CachePut [dict get $p key] [dict create deps $deps infos [dict get $p infos] csrc [dict get $modules $module csrc] mir $mir]
+  }
+  Installed $module [dict get $p procs] $h [dict get $p infos] [dict get $p cdef]
 }
 
 # ---------------------------------------------------------------- compile cache
@@ -498,7 +614,8 @@ proc ::tjit::CacheKey {module procs} {
     lappend ps $fq [dict get $P sig] [dict get $P bc] [dict get $P ns] [dict get $P idx]
   }
   list tjit-cache 2 [Fingerprint] [info patchlevel] \
-        [dict get $config -opt] $module $ps [ffi::Signature]
+        [dict get $config -opt] $module $ps [ffi::Signature] \
+        [expr {[dict get $config -outline] ? $codegen::outline : 0}]
 }
 proc ::tjit::CacheName {key} {
   set k [encoding convertto utf-8 $key]
@@ -623,6 +740,11 @@ proc ::tjit::Dump {what fq} {
 # $JT_PERFMAP=1: tjit::configure -perfmap 1 from the start
 if {[info exists ::env(JT_PERFMAP)] && [string is true -strict $::env(JT_PERFMAP)]} {
     catch {tjit::configure -perfmap 1}
+}
+# $JT_CONFIG: options of tjit::configure, applied when the package loads
+# (in every thread that loads it), e.g. JT_CONFIG="-background 1"
+if {[info exists ::env(JT_CONFIG)] && [catch {tjit::configure {*}$::env(JT_CONFIG)} msg]} {
+    puts stderr "tjit: JT_CONFIG: $msg"
 }
 
 package provide tjit 0.2

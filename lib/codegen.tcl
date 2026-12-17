@@ -521,6 +521,8 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         set out [dict get $outs $pc]
         set n [llength $stack]
         set T [lmap v $stack {K $v}]
+        # \x01pc\x01: where the code of pc starts (Outline splits the body there)
+        append body "\x01$pc\x01\n"
         # "L: ;" -- a declaration may follow, which only C23 allows after a label
         if {[dict exists $targets $pc]} { append body "L$pc: ;\n" }
         append body "  /* $pc: $op $a */\n"
@@ -1480,6 +1482,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     # ---- assemble
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n  JT_TEMPS;\n"
+    set declStart [string length $cc]
     # called with references (§48): taken at once, before any other call
     if {[llength [::tjit::analyze::MyRefParams $P]]} { append cc "  JtRef *_jtrf = jt_refs; jt_refs = NULL;\n" }
     set objvars {}
@@ -1525,6 +1528,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         if {$t eq "obj"} { append cc "  Tcl_Obj *$name = NULL;\n"; lappend objvars $name } \
         else { append cc "  [ctype $t] $name;\n" }
     }
+    set declEnd [string length $cc]
     if {$tailSelf} { append cc "T_top: ;\n" }
     for {set k 0} {$k < $np} {incr k} {
         if {[dict get $localT $k] eq "obj"} {
@@ -1580,7 +1584,9 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         dict for {spc d} $fe { lappend reset "fi$spc = 0; fm$spc = 0;" }
         set body [string map [list @TAILRESET@ [::join $reset " "]] $body]
     }
+    set bodyStart [string length $cc]
     append cc $body
+    set bodyEnd [string length $cc]
     set cleanup [::join [concat [lmap v $larrays {set _ "if (v$v) jt_larray_free(interp, v$v);"}] \
                                 [lmap v $nlarrays {set _ "jt_na_free(na$v);"}] \
                                 [lmap k [dict keys $tailObj] {set _ "JT_DROP(_tco$k);"}] \
@@ -1631,12 +1637,18 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         append cc "E_out: jt_errinfo(interp, [cstr $pn], [expr {[dict size $errk] ? "_jtl" : 0}]); $cleanup return TCL_ERROR;\n"
     }
     append cc "}\n\n"
+    set onames [concat $objvars [lmap v $larrays {set _ v$v}]]
+    # cold paths to functions of their own (Outline)
+    lassign [Outline $i [typedParams $P $ret] [string range $cc $declStart $declEnd-1] \
+                 "[string range $cc 0 $bodyStart-1][string range $cc $bodyEnd end]" \
+                 [string range $cc $bodyStart $bodyEnd-1] [Arms $bc $states $info] \
+                 [dict getdef $info preds {}] $onames] obody before after
+    set cc "$before[string range $cc 0 $bodyStart-1]$obody[string range $cc $bodyEnd end]$after"
     # Every Tcl_Obj* of the function lives in one array in memory, not in
     # variables: the error exits (E_out, reached from hundreds of checks)
     # release them all, and as SSA variables they made MIR build a phi with
     # hundreds of operands for each one (tcllib's MD5Hash: minutes of
     # codegen).  They are pointers passed to Tcl calls; a load is cheap.
-    set onames [concat $objvars [lmap v $larrays {set _ v$v}]]
     if {[llength $onames]} {
         set defs "  Tcl_Obj *_jo\[[llength $onames]\] = \{0\};\n"
         set undefs ""
@@ -1651,6 +1663,255 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         append cc $undefs
     }
     return $cc
+}
+
+# ---------------------------------------------------------------- cold paths
+#
+# Outlining (§59, item 1).  MIR generates the machine code of a function on
+# its first call (jtmir's lazy generation), and that costs in proportion to
+# the size of the function, the branches that never run included.  So the
+# arms of conditional branches (if, switch...) that only leave through an
+# error, or that are big, become static functions of their own: an arm that
+# never runs is never generated, and the function that holds it is smaller.
+#
+# It works on the C text of the function, split at the pc markers
+# (\x01pc\x01): a region is a run of whole pcs [a, e] entered only at a (no
+# label inside it is named outside it).  Its function receives the
+# function's parameters, the array _jo (the Tcl_Obj* locals, shared) and a
+# struct with the other locals it names, copied in and back out.  Each label
+# outside the region that it names becomes a return code, on which the
+# caller jumps; 0 goes on after the call, where the region's code went on.
+# Regions nest.
+#
+# Minimum lines of C of a region: one that leaves only through errors (cold),
+# another arm, an arm run on every iteration of a loop; 0 turns one off.
+variable ::tjit::codegen::outline {cold 8 arm 60 loop 0}
+
+# pcs where an arm of a conditional branch begins: the instruction after the
+# branch, and each target not also reached from the instruction before it
+proc ::tjit::codegen::Arms {bc states info} {
+    set preds [dict getdef $info preds {}]
+    set order {}
+    foreach {pc op a} [dict get $bc ins] { if {[dict exists $states $pc]} { lappend order $pc } }
+    set prevOf {}; set nextOf {}
+    foreach p [lrange $order 0 end-1] q [lrange $order 1 end] { dict set prevOf $q $p; dict set nextOf $p $q }
+    set arms {}
+    foreach {pc op a} [dict get $bc ins] {
+        if {![dict exists $states $pc]} continue
+        switch -- $op {
+            jumpTrue - jumpFalse { set ts [list [lindex $a 0]] }
+            jumpTable - jumpTableNum {
+                set ts [lmap {key off} [dict get [lindex [dict get $bc aux] [lindex $a 0]] mapping] {expr {$pc + $off}}]
+            }
+            default continue
+        }
+        if {[dict exists $nextOf $pc]} { dict set arms [dict get $nextOf $pc] 1 }
+        foreach t $ts {
+            if {![dict exists $prevOf $t] || ![dict exists $preds $t [dict get $prevOf $t]]} { dict set arms $t 1 }
+        }
+    }
+    return $arms
+}
+
+# C text without character and string literals and comments
+proc ::tjit::codegen::OClean {t} {
+    regsub -all {'(?:[^'\\\n]|\\.)+'} $t 0 t
+    regsub -all {"(?:[^"\\\n]|\\.)*"} $t {""} t
+    regsub -all {/\*.*?\*/} $t "" t
+    return $t
+}
+
+# the variables declared at the top of a function: name -> C declarator
+# format (%s: the name)
+proc ::tjit::codegen::ODecls {text skip} {
+    set vars {}
+    foreach st [split [string map {\n " "} $text] ";"] {
+        set parts [split $st ,]
+        set re {^\s*((?:const\s+)?(?:unsigned\s+)?[A-Za-z_]\w*)(?:\s*(\*+)\s*|\s+)([A-Za-z_]\w*)\s*(?:=.*)?$}
+        if {![regexp $re [lindex $parts 0] -> type stars name]} continue
+        if {$type in {return goto if else case}} continue
+        set decl [list [list $name "$type $stars"]]
+        foreach p [lrange $parts 1 end] {
+            if {[regexp {^\s*(\**)\s*([A-Za-z_]\w*)\s*(?:=.*)?$} $p -> s2 nm]} { lappend decl [list $nm "$type $s2"] }
+        }
+        foreach d $decl {
+            lassign $d nm ty
+            if {$nm in $skip || [string match _jt_* $nm] || $nm eq "_jo"} continue
+            dict set vars $nm $ty
+        }
+    }
+    return $vars
+}
+
+# The body of function JT<i>, its cold regions outlined: {body before after},
+# before (the regions' structs and prototypes) and after (their functions)
+# go around the function.  params: its parameters {"type name" ...}; decls:
+# the text of its declarations; rest: the text of the function but its body;
+# arms: pcs where an arm begins; preds: pc -> {pred 1 ...}; onames: the
+# names of the Tcl_Obj* locals in _jo.
+proc ::tjit::codegen::Outline {i params decls rest body arms preds onames} {
+    variable outline; variable O
+    # head pc text pc text...: each text begins with the marker's newline
+    set parts [split $body \x01]
+    set head [lindex $parts 0]
+    set pcs {}; set texts {}
+    foreach {pc t} [lrange $parts 1 end] { lappend pcs $pc; lappend texts [string range $t 1 end] }
+    set n [llength $pcs]
+    if {!$n || ![dict get $::tjit::config -outline] || ![tcl::mathfunc::max {*}[dict values $outline]]} {
+        return [list "$head[::join $texts ""]" "" ""]
+    }
+    array unset O
+    set O(i) $i; set O(n) $n; set O(seq) 0; set O(before) ""; set O(after) ""
+    set O(defIdx) {}; set O(params) $params; set O(jo) [expr {[llength $onames] > 0}]
+    set O(vars) [ODecls $decls $onames]
+    set O(preds) $preds
+    set restC [OClean $rest]
+    set O(restDefs) [lmap {- x} [regexp -all -inline {(?:^|\n)\s*([A-Za-z_]\w*):} $restC] {set x}]
+    set lrefs {}
+    foreach x [lsort -unique [regexp -all -inline {\m(?:L\d+|E_\w+|Q_ok|X_out|C_\d+|T_top)\M} $restC]] {
+        dict lappend lrefs $x -1
+    }
+    set k 0
+    foreach pc $pcs t $texts {
+        set O(pc,$k) $pc; set O(text,$k) $t
+        set c [OClean $t]
+        set O(def,$k) [expr {[regexp {(?:^|\n)(L\d+): ;} $c -> d] ? $d : ""}]
+        if {$O(def,$k) ne ""} { dict set O(defIdx) $O(def,$k) $k }
+        regsub {(^|\n)L\d+: ;} $c {\1} c
+        set O(refs,$k) [lsort -unique [regexp -all -inline {\m(?:L\d+|E_\w+|Q_ok|X_out|C_\d+|T_top)\M} $c]]
+        foreach x $O(refs,$k) { dict lappend lrefs $x $k }
+        set O(clean,$k) $c
+        set O(bad,$k) [regexp {\mreturn\M|\mT_top\M|@TAILRESET@} $c]
+        set O(lines,$k) [regexp -all \n $t]
+        set O(arm,$k) [dict exists $arms $pc]
+        incr k
+    }
+    set O(lrefs) $lrefs
+    # loops: a label named at or after the code it labels
+    set O(spans) {}
+    for {set k 0} {$k < $n} {incr k} {
+        if {$O(def,$k) eq ""} continue
+        set rs [dict getdef $lrefs $O(def,$k) {}]
+        if {[llength $rs] && [tcl::mathfunc::max {*}$rs] >= $k} { lappend O(spans) [list $k [tcl::mathfunc::max {*}$rs]] }
+    }
+    set b [OEmit 0 [expr {$n - 1}] 0]
+    set r [list "$head$b" $O(before) $O(after)]
+    array unset O
+    return $r
+}
+
+proc ::tjit::codegen::OEmit {lo hi inner} {
+    variable O
+    set out ""
+    for {set k $lo} {$k <= $hi} {incr k} {
+        if {!($inner && $k == $lo) && $O(arm,$k)} {
+            lassign [OGrow $k $hi] e joins
+            if {$e >= $k && [OQualifies $k $e $joins]} {
+                append out [ORegion $k $e]
+                set k $e
+                continue
+            }
+        }
+        append out $O(text,$k)
+    }
+    return $out
+}
+
+# {e joins}: e, the last pc of the biggest region that begins at k and ends
+# by hi (-1: none); joins, whether the code after it is also reached from
+# before k (an arm of an if, not the rest of the function after it)
+proc ::tjit::codegen::OGrow {k hi} {
+    variable O
+    if {$O(bad,$k)} { return {-1 0} }
+    set need $k; set best -1; set e $k; set joins 0
+    while 1 {
+        if {$need <= $e} { set best $e }
+        set c [expr {$e + 1}]
+        if {$c > $hi || $O(bad,$c)} break
+        if {$O(def,$c) ne ""} {
+            set rs [dict getdef $O(lrefs) $O(def,$c) {}]
+            if {[llength $rs]} {
+                if {[tcl::mathfunc::min {*}$rs] < $k} { set joins [expr {$best == $e}]; break }
+                set need [tcl::mathfunc::max $need {*}$rs]
+            }
+        }
+        set e $c
+    }
+    return [list $best $joins]
+}
+
+# labels named in [k, e] and not defined there
+proc ::tjit::codegen::OExits {k e} {
+    variable O
+    set refs {}; set defs {}
+    for {set c $k} {$c <= $e} {incr c} {
+        foreach x $O(refs,$c) { dict set refs $x 1 }
+        if {$O(def,$c) ne ""} { dict set defs $O(def,$c) 1 }
+    }
+    lmap x [dict keys $refs] { expr {[dict exists $defs $x] ? [continue] : $x} }
+}
+
+proc ::tjit::codegen::OQualifies {k e joins} {
+    variable O; variable outline
+    set lines 0
+    for {set c $k} {$c <= $e} {incr c} { incr lines $O(lines,$c) }
+    set exits [OExits $k $e]
+    foreach x $exits {
+        if {$x ni $O(restDefs) && ![dict exists $O(defIdx) $x]} { return 0 }
+    }
+    # cold: only errors leave it, and it does not go on into the next pc
+    set falls [expr {$e + 1 < $O(n) && (![dict size $O(preds)] || [dict exists $O(preds) $O(pc,[expr {$e + 1}]) $O(pc,$e)])}]
+    set cold [expr {!$falls && [llength $exits] && [llength [lsearch -all -not -regexp $exits {^E_}]] == 0}]
+    set inloop 0
+    foreach s $O(spans) {
+        lassign $s q r
+        if {$q <= $k && $k <= $r && !($q == $k && $r <= $e)} { set inloop 1; break }
+    }
+    # not cold: an arm, which ends where the code joins again
+    if {!$cold && !$joins} { return 0 }
+    set min [dict get $outline [expr {$cold ? "cold" : $inloop ? "loop" : "arm"}]]
+    expr {$min > 0 && $lines >= $min}
+}
+
+# the region [k, e] as a function; returns the code that calls it
+proc ::tjit::codegen::ORegion {k e} {
+    variable O
+    set s [incr O(seq)]
+    set name "JT$O(i)_R$s"
+    set body [OEmit $k $e 1]
+    set ids {}
+    for {set c $k} {$c <= $e} {incr c} { foreach x [regexp -all -inline {\m[A-Za-z_]\w*\M} $O(clean,$c)] { dict set ids $x 1 } }
+    set vars [lmap v [dict keys $O(vars)] { expr {[dict exists $ids $v] ? $v : [continue]} }]
+    set exits [OExits $k $e]
+    set pnames [lmap p $O(params) { regexp -inline {[A-Za-z_]\w*$} $p }]
+    set proto "static int $name\([::join [concat $O(params) [list "Tcl_Obj **_jo" "struct ${name}s *_rs"]] {, }])"
+    set st "struct ${name}s \{"
+    foreach v $vars { append st " [dict get $O(vars) $v]$v;" }
+    if {![llength $vars]} { append st " char _u;" }
+    append O(before) "$st \};\n$proto;\n"
+    set f "/* cold path of JT$O(i): pcs $O(pc,$k)-$O(pc,$e) */\n$proto \{ JT_TEMPS;\n  int _rx = 0;\n"
+    foreach v $vars { append f "  [dict get $O(vars) $v]$v = _rs->$v;\n" }
+    append f $body "  goto R_out;\n"
+    set j 0
+    foreach x $exits { append f "$x: _rx = [incr j]; goto R_out;\n" }
+    append f "R_out:"
+    foreach v $vars { append f " _rs->$v = $v;" }
+    append f " return _rx;\n\}\n\n"
+    append O(after) $f
+    # the call: the label of the first pc stays outside
+    set c [expr {$O(def,$k) ne "" ? "$O(def,$k): ;\n" : ""}]
+    append c "  \{ struct ${name}s _s$s; int _r$s;"
+    foreach v $vars { append c " _s$s.$v = $v;" }
+    append c "\n    _r$s = $name\([::join [concat $pnames [list [expr {$O(jo) ? "_jo" : "NULL"}] "&_s$s"]] {, }]);"
+    foreach v $vars { append c " $v = _s$s.$v;" }
+    if {[llength $exits]} {
+        append c "\n    switch (_r$s) \{"
+        set j 0
+        foreach x $exits { append c " case [incr j]: goto $x;" }
+        append c " \}"
+    }
+    append c " \}\n"
+    return $c
 }
 
 # number of stack values consumed by an instruction (for materialization)

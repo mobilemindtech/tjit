@@ -994,6 +994,7 @@ proc ::tjit::analyze::foreaches {bc} {
 #   incrInit pcs where an incr creates the variable
 #   rets     list of returned kinds (int|double|char|obj|void|junk|none)
 #   targets  jump target pcs
+#   preds    pc -> {pred 1 ...}  the instructions that go on at pc
 #   ucache   vars whose unicode representation is used for indexing
 #   fe       foreach descriptors (see foreaches)
 proc ::tjit::analyze::once {P localT registry retTypes} {
@@ -1030,7 +1031,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
     }
     set states [dict create 0 [list {} $assigned0]]
     set work {0}
-    set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}
+    set calls {}; set incrInit {}; set rets {}; set targets {}; set outs {}; set ucache {}; set preds {}
     # exits: the codes other than ok/error the procedure's caller may get,
     # {code level}: level 0, the code itself; level > 0, TCL_RETURN with
     # that many levels left.  abn: pc of a direct call that may get one ->
@@ -2110,6 +2111,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
         }
         dict set outs $pc $stack
         foreach s $succ {
+            dict set preds $s $pc 1
             set sassigned $assigned
             if {[llength $extra] && $s == [lindex $extra 0]} { set sassigned [lindex $extra 1] }
             set sstack [dict getdef $sstacks $s $stack]
@@ -2129,7 +2131,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
     dict create localT $localT states $states outs $outs calls $calls incrInit $incrInit \
         nullable $nullable checks $checks mirrors $mirrors unlinked $unlinked iters $iters \
         rets $rets targets $targets changed $changed ucache $ucache fe $fe \
-        exits $exits abn $abn
+        exits $exits abn $abn preds $preds
 }
 
 # a direct call of tgt, which may end with other codes than ok and error

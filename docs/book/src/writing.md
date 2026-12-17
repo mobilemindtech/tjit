@@ -185,11 +185,13 @@ translate. See [Calling Tcl](calls.md).
 ## Global configuration
 
 ```tcl
-tjit::configure                    ;# -enable 1 -onfail error -opt -O2 -perfmap 0 -cache ...
+tjit::configure                    ;# -enable 1 -onfail error -opt -O2 -perfmap 0 -outline 1 -tierup 0 -background 0 -cache ...
 tjit::configure -onfail interp     ;# a module that fails to compile runs interpreted (with a warning)
 tjit::configure -enable 0          ;# tjit::proc defines plain procs from now on
 tjit::configure -opt -O1           ;# backend optimization level
 tjit::configure -cache ""          ;# no compile cache on disk
+tjit::configure -background 1      ;# compile in another thread, run as Tcl meanwhile
+tjit::configure -tierup 100        ;# run as Tcl for the first 100 calls of a module
 ```
 
 ## The compile cache

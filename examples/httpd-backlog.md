@@ -78,10 +78,12 @@ Os testes ficam em `tests/httpd.test` (`tclsh9.0 tests/all.tcl httpd`).
 
 ## Próximos passos possíveis
 
-- [ ] Primeiro pedido de cada thread leva ~0,4 s (0,17 s no servidor
-      original): é o custo da primeira chamada dos procs compilados no tjit,
-      mesmo depois de `tjit::compile`. Causa: geração preguiçosa do MIR.
-      Investigado; plano em `docs/design.md` §59 (compilação em camadas)
+- [x] Primeiro pedido de cada thread leva ~0,5 s: é o custo da primeira
+      chamada dos procs compilados no tjit, mesmo depois de
+      `tjit::compile` (geração preguiçosa do MIR). Com
+      `JT_CONFIG="-background 1"` o módulo compila numa thread à parte e o
+      primeiro pedido leva ~5 ms (`docs/design.md` §59). Sem a opção, o
+      comportamento não muda
 - [ ] Teste automático de slow read e de 408 (hoje verificados à mão: os
       prazos de 10–15 s deixam a suíte lenta); expor os prazos como opções
 - [ ] `-maxperip` padrão 1024: um benchmark local com mais conexões

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The first call of a large compiled procedure no longer has to wait for
+  its machine code (design §59):
+  - cold paths (arms of `if`/`switch` that only raise errors, and big arms
+    outside loops) go to C functions of their own, generated only if they
+    run (`tjit::configure -outline`, on by default);
+  - `tjit::configure -tierup N`: a module runs as plain Tcl for its first
+    N calls, then is compiled;
+  - `tjit::configure -background 1`: a module is compiled, and all its
+    machine code generated, in another thread while its procs run as plain
+    Tcl; the compiled commands are installed from the event loop
+    (`jtmir::compile -async`). The HTTP example's first request: ~0.5 s,
+    5 ms with `-background 1`;
+  - `JT_CONFIG`: options of `tjit::configure` from the environment, in
+    every thread that loads the package.
 - `vec bytes VEC ?FIRST? ?LAST?`: the bytes of a range of elements, as
   `lrange` (a field of a receive buffer, without copying the rest);
   compiled to a direct call.

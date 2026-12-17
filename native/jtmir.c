@@ -5,6 +5,11 @@
  * MIT), and binds the entry points as Tcl commands.
  *
  *   jtmir::compile code ?-O level? ?-lazy bool? ?-peephole bool? ?-big insns?  -> handle
+ *   jtmir::compile code ... -async cmdPrefix
+ *                                    compiled and generated (all of it) in a
+ *                                    thread of its own; then, in this thread's
+ *                                    event loop: {*}cmdPrefix ok handle mir
+ *                                    or {*}cmdPrefix error message {}
  *   jtmir::bind cmdName handle symbol
  *   jtmir::release handle
  *   jtmir::dump code                 MIR of code (after the jump peephole)
@@ -500,6 +505,127 @@ loaded:
     return ctx;
 }
 
+/* ---------------------------------------------------------------- background compilation
+ * jtmir::compile -async: c2mir, the link and the generation of every
+ * function (eager: nothing is left for the first call) run in a thread of
+ * their own.  A MIR context is only data and machine code, so the unit is
+ * handed to the thread that asked once it is complete, through an event
+ * (Tcl_ThreadQueueEvent); the callback binds its commands there.  The
+ * compiling thread sees no Tcl_Obj of the other: the code, the names and
+ * the externs travel as bytes. */
+typedef struct {
+    Tcl_ThreadId owner;
+    Tcl_Interp *interp;         /* preserved until the event runs */
+    Tcl_Obj *cmd;               /* the owner's */
+    char *code;                 /* C, or binary MIR (isMir) */
+    Tcl_Size codeLen;
+    int isMir, level, peephole, big;
+    char *names, *externs;      /* string forms, or NULL */
+    /* results, read by the owner after the event arrives */
+    MIR_context_t ctx;
+    char *err;
+    unsigned char *mir;
+    size_t mirLen;
+    long peepholes;
+} AsyncJob;
+
+typedef struct { Tcl_Event header; AsyncJob *job; } AsyncEvent;
+
+static char *DupBytes(const char *p, size_t n) {
+    char *r = Tcl_Alloc(n + 1);
+    memcpy(r, p, n);
+    r[n] = 0;
+    return r;
+}
+
+static void AsyncFree(AsyncJob *j) {
+    Tcl_Free(j->code);
+    if (j->names) Tcl_Free(j->names);
+    if (j->externs) Tcl_Free(j->externs);
+    if (j->err) Tcl_Free(j->err);
+    if (j->mir) Tcl_Free(j->mir);
+    Tcl_Free(j);
+}
+
+/* in the owner thread: the unit becomes a handle, then the callback */
+static int AsyncDone(Tcl_Event *ev, int flags) {
+    AsyncJob *j = ((AsyncEvent *)ev)->job;
+    Tcl_Interp *interp = j->interp;
+    if (!(flags & TCL_FILE_EVENTS)) return 0;
+    if (!Tcl_InterpDeleted(interp)) {
+        InterpData *d = Tcl_GetAssocData(interp, PACKAGE_NAME, NULL);
+        Tcl_Obj *cmd = Tcl_DuplicateObj(j->cmd);
+        int code, isNew;
+        Tcl_IncrRefCount(cmd);
+        if (j->ctx && d) {
+            char handle[32];
+            Unit *u = Tcl_Alloc(sizeof *u);
+            u->ctx = j->ctx;
+            u->refs = 1;
+            j->ctx = NULL;
+            d->peepholes += j->peepholes;
+            snprintf(handle, sizeof handle, "jtmir%d", ++d->seq);
+            Tcl_SetHashValue(Tcl_CreateHashEntry(&d->units, handle, &isNew), u);
+            Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj("ok", -1));
+            Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(handle, -1));
+            Tcl_ListObjAppendElement(NULL, cmd, j->mir ? Tcl_NewByteArrayObj(j->mir, (Tcl_Size)j->mirLen) : Tcl_NewObj());
+        } else {
+            Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj("error", -1));
+            Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(j->err ? j->err : "jtmir: interpreter gone", -1));
+            Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewObj());
+        }
+        code = Tcl_EvalObjEx(interp, cmd, TCL_EVAL_GLOBAL);
+        if (code != TCL_OK) Tcl_BackgroundException(interp, code);
+        Tcl_DecrRefCount(cmd);
+    }
+    if (j->ctx) { MIR_gen_finish(j->ctx); MIR_finish(j->ctx); }
+    Tcl_DecrRefCount(j->cmd);
+    Tcl_Release(interp);
+    AsyncFree(j);
+    return 1;
+}
+
+static Tcl_ThreadCreateType AsyncWorker(void *cd) {
+    AsyncJob *j = cd;
+    Tcl_Interp *wi = Tcl_CreateInterp();       /* for Compile's messages */
+    Tcl_Obj *names = j->names ? Tcl_NewStringObj(j->names, -1) : NULL;
+    Tcl_Obj *externs = j->externs ? Tcl_NewStringObj(j->externs, -1) : NULL;
+    Tcl_Obj *mirOut = NULL;
+    AsyncEvent *ev;
+    ThreadState *ts;
+    if (names) Tcl_IncrRefCount(names);
+    if (externs) Tcl_IncrRefCount(externs);
+    j->ctx = Compile(wi, j->code, j->isMir ? j->codeLen : -1, j->isMir ? NULL : &mirOut,
+                     j->level, 0, j->peephole, j->big, &j->peepholes, names, externs);
+    if (!j->ctx) {
+        const char *m = Tcl_GetString(Tcl_GetObjResult(wi));
+        j->err = DupBytes(m, strlen(m));
+    } else {
+        /* every function is generated: the level table is not needed again */
+        ForgetLevel(j->ctx);
+        if (mirOut) {
+            Tcl_Size n;
+            const unsigned char *b;
+            Tcl_IncrRefCount(mirOut);
+            b = Tcl_GetBytesFromObj(NULL, mirOut, &n);
+            if (b) { j->mir = (unsigned char *)DupBytes((const char *)b, (size_t)n); j->mirLen = (size_t)n; }
+            Tcl_DecrRefCount(mirOut);
+        }
+    }
+    if (names) Tcl_DecrRefCount(names);
+    if (externs) Tcl_DecrRefCount(externs);
+    Tcl_DeleteInterp(wi);
+    ev = Tcl_Alloc(sizeof *ev);
+    ev->header.proc = AsyncDone;
+    ev->job = j;
+    Tcl_ThreadQueueEvent(j->owner, &ev->header, TCL_QUEUE_TAIL);
+    Tcl_ThreadAlert(j->owner);
+    ts = State();
+    if (ts->levelsReady) { Tcl_DeleteHashTable(&ts->levels); ts->levelsReady = 0; }
+    Tcl_FinalizeThread();
+    TCL_THREAD_CREATE_RETURN;
+}
+
 static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
     InterpData *d = cd;
     /* lazy generation (a thunk generates a function on its first call)
@@ -512,7 +638,7 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
     MIR_context_t ctx;
     Unit *u;
     char handle[32];
-    Tcl_Obj *mirVar = NULL, *mirOut = NULL, *names = NULL, *externs = NULL;
+    Tcl_Obj *mirVar = NULL, *mirOut = NULL, *names = NULL, *externs = NULL, *async = NULL;
     const char *code;
     Tcl_Size mirLen = -1;
     if (objc < 2 || objc % 2) {
@@ -527,8 +653,9 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
         if (strcmp(o, "-mirout") == 0) { mirVar = objv[i+1]; continue; }
         if (strcmp(o, "-names") == 0) { names = objv[i+1]; continue; }
         if (strcmp(o, "-externs") == 0) { externs = objv[i+1]; continue; }
+        if (strcmp(o, "-async") == 0) { async = objv[i+1]; continue; }
         if (!dst) {
-            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir, -mirout, -names or -externs", o));
+            Tcl_SetObjResult(interp, Tcl_ObjPrintf("bad option \"%s\": must be -O, -lazy, -peephole, -big, -mir, -mirout, -names, -externs or -async", o));
             return TCL_ERROR;
         }
         if ((dst == &level || dst == &big ? Tcl_GetIntFromObj(interp, objv[i+1], dst)
@@ -544,6 +671,36 @@ static int CompileCmd(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const obj
         if (!code) return TCL_ERROR;
     } else {
         code = Tcl_GetString(objv[1]);
+    }
+    if (async) {
+        AsyncJob *j = Tcl_Alloc(sizeof *j);
+        Tcl_ThreadId id;
+        Tcl_Size n;
+        memset(j, 0, sizeof *j);
+        if (mir) {
+            j->code = DupBytes(code, (size_t)mirLen);
+            j->codeLen = mirLen;
+        } else {
+            (void)Tcl_GetStringFromObj(objv[1], &n);
+            j->code = DupBytes(code, (size_t)n);
+            j->codeLen = n;
+        }
+        j->isMir = mir; j->level = level; j->peephole = peephole; j->big = big;
+        if (names) { const char *p = Tcl_GetStringFromObj(names, &n); j->names = DupBytes(p, (size_t)n); }
+        if (externs) { const char *p = Tcl_GetStringFromObj(externs, &n); j->externs = DupBytes(p, (size_t)n); }
+        j->owner = Tcl_GetCurrentThread();
+        j->interp = interp;
+        j->cmd = async;
+        Tcl_IncrRefCount(async);
+        Tcl_Preserve(interp);
+        if (Tcl_CreateThread(&id, AsyncWorker, j, TCL_THREAD_STACK_DEFAULT, TCL_THREAD_NOFLAGS) != TCL_OK) {
+            Tcl_DecrRefCount(async);
+            Tcl_Release(interp);
+            AsyncFree(j);
+            Tcl_SetObjResult(interp, Tcl_NewStringObj("jtmir: can't create a compiler thread", -1));
+            return TCL_ERROR;
+        }
+        return TCL_OK;
     }
     ctx = Compile(interp, code, mirLen, mirVar && !mir ? &mirOut : NULL, level, lazy, peephole, big, &d->peepholes, names, externs);
     if (!ctx) return TCL_ERROR;

@@ -111,6 +111,19 @@ Otherwise, sets options.
 | `-opt` | `-O2` | backend optimization level (`-O0` … `-O2`) |
 | `-cache` | see below | directory of the compile cache; `""` keeps it in memory only |
 | `-perfmap` | `0` | `1`: write `/tmp/perf-PID.map`, so Linux `perf` names compiled code (see [Profiling](performance.md#profiling)) |
+| `-outline` | `1` | cold paths (arms that only raise errors, big arms of `if`/`switch` outside loops) go to C functions of their own, generated only if they run |
+| `-tierup` | `0` | `N`: a module runs as plain Tcl for its first `N` calls (of any of its procs), then is compiled; `0` compiles on the first call |
+| `-background` | `0` | `1`: a module is compiled, and all its machine code generated, in another thread; its procs run as plain Tcl until it is ready |
+
+`-tierup` and `-background` trade exactness for latency: while a module runs
+as plain Tcl (tier 0), its procs are the procs they stand for, so the type
+annotations are not enforced (no conversion of the arguments, bignums
+instead of overflow errors) and what the compiler would refuse (with
+`-onfail error`) only shows when the module compiles. `tjit::compile`
+compiles at once, whatever `-tierup` says; with `-background 1` it returns
+before the code is ready. Modules holding the commands of C functions
+(`tjit::ffi::func`) are always compiled at once. See
+[the first call](performance.md#the-first-call).
 
 ## tjit::cache
 
@@ -209,3 +222,4 @@ Windows).
 | `JT_CACHE` | default compile cache directory (`""`: none on disk); the tests use none unless it is set |
 | `JT_LINT` | `1`: the tests also compile the generated C with `gcc -Wall` |
 | `JT_PERFMAP` | `1`: `tjit::configure -perfmap 1` at package load |
+| `JT_CONFIG` | options of `tjit::configure`, applied at package load (in every thread), e.g. `JT_CONFIG="-background 1"` |

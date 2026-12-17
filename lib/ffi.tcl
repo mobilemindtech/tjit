@@ -272,6 +272,7 @@ proc ::tjit::ffi::func {lib names params {ret void}} {
     # direct call (its entry converts the arguments)
     lassign [::tjit::ffi::Wrapper $id {}] wparams wret body
     ::tjit::Define $ns $fq $wparams {*}$wret $body
+    ::tjit::Native $fq
     return $fq
 }
 
@@ -345,6 +346,7 @@ proc ::tjit::ffi::VCall {id fq args} {
         set name ::tjit::ffi::v${id}_[dict size $vcache]
         lassign [Wrapper $id $types] wp wret body
         ::tjit::Define ::tjit::ffi $name $wp {*}$wret $body
+        ::tjit::Native $name
         dict set vcache $key $name
     }
     tailcall [dict get $vcache $key] {*}[lrange $args 0 $n-1] {*}[lmap {t v} $extra {set v}]

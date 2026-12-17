@@ -360,8 +360,9 @@ inline):
    consequência de trocar um `tjit::proc` por `proc`, §16), diferenças em
    relação ao Tcl, mensagens de erro e como corrigi-las, e benchmarks.
 8. **Compilação em camadas** (§59): caminhos frios em funções
-   separadas, subida de camada por contador, compilação em segundo plano
-   e, por último, especulação guiada por perfil.
+   separadas ✅, subida de camada por contador ✅ (`-tierup`), compilação
+   em segundo plano ✅ (`-background`) e, por último, especulação guiada
+   por perfil.
 
 ## 13. Questões em aberto
 
@@ -2566,7 +2567,7 @@ Resultado com 1 thread (núcleo fixo, 128 conexões): ~20k → ~22,8k req/s,
 (`send` no loopback, que já faz a recepção do cliente) e o notificador do
 Tcl (`fstat` + `epoll_ctl` a cada evento, ~7% das amostras) ficam iguais.
 
-## 59. Plano futuro: a latência da primeira chamada e a compilação em camadas
+## 59. A latência da primeira chamada e a compilação em camadas
 
 **Achado (2026-12-15).** O primeiro pedido de cada thread do
 `examples/httpd.tcl` leva ~0,4 s (0,17 s antes do endurecimento do §58),
@@ -2634,3 +2635,79 @@ chama é religado ou recompilado, como o `Invalidate` já faz.
 explícito gerar tudo na hora (com `-lazy` para o comportamento atual),
 mantendo preguiçosa a compilação disparada pela primeira chamada; e, no
 exemplo, dividir `Build` e `readable` em procs menores.
+
+**Implementado (2026-12-16): itens 1 a 3.**
+
+*1. Caminhos frios* (`codegen::Outline`, `-outline 1` por padrão). Feito
+sobre o texto C de cada função: o laço do `proc1` marca o início de cada
+pc (`\x01pc\x01`), e no fim o corpo é cortado nessas marcas. Uma região
+é uma sequência de pcs inteiros `[a, e]` em que nenhum rótulo interno é
+citado de fora (nem pelo epílogo: tratadores de `catch`); começa num
+braço de desvio condicional (o pc seguinte a `jumpTrue`/`jumpFalse`, ou
+um alvo que o pc anterior não alcança caindo, `jumpTable`). A função da
+região recebe os parâmetros da função, o vetor `_jo` (os `Tcl_Obj*`,
+compartilhados) e uma struct com os demais locais que cita, copiados na
+entrada e de volta na saída (o pai não toma o endereço dos seus locais:
+continuam em registradores). Cada rótulo de fora citado na região vira um
+código de retorno, e o pai faz o `goto`; o 0 segue depois da chamada, que
+é onde o código da região seguia. Os erros já registrados (`E_*_k`)
+ficam no pai, sem registrar de novo. Recusa regiões com `return`,
+`T_top` (tailcall de si mesmo). Regiões se aninham. Critério: *fria*
+(só sai por erro e não cai no pc seguinte, ≥ 8 linhas de C), ou *braço*
+(termina onde o código se junta de novo, ≥ 60 linhas) fora de laços.
+Duas lições das medidas:
+
+- O braço "resto da função" (`if {erro} {return ...}` seguido do resto)
+  parecia frio pela estrutura e é o caminho quente; daí a exigência da
+  junção.
+- Braço dentro de laço custa uma chamada e cópias por iteração: o corpo
+  inteiro do laço do `bench/json.tcl` separado dobrou o tempo da
+  contagem (11 → 21 ms). Dentro de laços só saem regiões frias.
+
+Efeito no httpd: −7% de instruções MIR geradas no primeiro pedido, sem
+ganho de tempo. O primeiro pedido executa a maior parte do código das
+funções enormes, e as funções que antes passavam de 8000 instruções
+(geradas em `-O1`, ver `-big`) agora caem abaixo e vão para `-O2`.
+Sem cache, o `Outline` soma ~0,3 s à compilação do módulo (Tcl); o
+tempo de execução dos benchmarks não muda.
+
+*2. Camadas por contador* (`-tierup N`, 0 por padrão). A primeira chamada
+de um stub instala a camada 0: os procs Tcl que os `tjit::proc`
+representam, com `::tjit::Count module;` na primeira linha do corpo (as
+linhas dos erros não mudam). Cada chamada de qualquer proc do módulo
+conta; no N-ésimo, `CompileModule`. Estados do módulo: `stubs`,
+`counting`, `compiling`, `compiled`, `interp`. `tjit::compile` explícito
+compila na hora. A camada 0 é Tcl puro: as anotações de tipo não são
+impostas e as recusas do compilador só aparecem ao compilar (a suíte, em
+`-tierup 3`, falha nesses pontos, como esperado). Os procs dos comandos
+de funções C (`tjit::ffi::func`, marcados `native` no registro) não têm
+forma Tcl: um módulo com algum deles compila sempre na hora.
+
+*3. Compilação em segundo plano* (`-background 1`, 0 por padrão).
+`jtmir::compile ... -async cmd` copia o código (C, ou MIR binário do
+cache), os nomes e os externos como bytes e cria uma thread
+(`AsyncWorker`) que roda `Compile` com um interpretador próprio, só para
+as mensagens, e geração ansiosa (`-lazy 0`): nada fica para a primeira
+chamada. A unidade pronta volta à thread dona por um evento
+(`Tcl_ThreadQueueEvent`), que registra o handle e chama `{*}cmd ok handle
+mir` (ou `error msg`). O contexto MIR é só dados e código de máquina, então
+troca de thread sem cuidado especial. A tabela de níveis (`Level`) da
+unidade é esquecida na thread compiladora: com tudo gerado, não volta a
+ser lida. No Tcl, `CompileModule $m 1` faz a análise e o C na thread
+chamadora (ou os lê do cache), instala a camada 0 (`compiling`) e
+dispara a compilação. `AsyncDone` instala os comandos compilados, ou
+descarta o resultado se o módulo mudou entretanto (contador `gen`,
+incrementado por `Invalidate`). Se o MIR do cache não carrega, recompila
+do C, ainda em segundo plano. Uma falha com `-onfail error` vai para o
+tratador de erros de fundo (`bgerror`), e o módulo fica interpretado.
+
+Medidas (httpd, 1 thread, primeiro pedido assim que a porta abre):
+padrão 0,51–0,53 s; `JT_CONFIG="-background 1"` 5 ms (servido pela
+camada 0; os comandos compilados entram ~1 s depois, sem pausa
+perceptível). `JT_CONFIG` aplica opções do `tjit::configure` ao carregar
+o pacote, em cada thread que o carrega.
+
+**Limites.** A análise e a geração de C são Tcl e rodam na thread
+chamadora (~2 s sem cache no httpd); só um acerto de cache as evita. O
+programa precisa de um laço de eventos para receber o código compilado.
+O item 4 (especulação com desotimização) segue como plano.

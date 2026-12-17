@@ -1,0 +1,218 @@
+# tier.test -- the first-call latency (design §59): cold paths outlined,
+# tiers by call count (-tierup), compilation in another thread (-background)
+source [file join [file dirname [file normalize [info script]]] common.tcl]
+
+testConstraint mirBackend $::tjit::available
+set libc {libc.so.6 libc.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.dll}
+testConstraint libc [expr {[testConstraint mirBackend] && ![catch {tjit::ffi::lib c $libc}]}]
+
+# the options these tests change, restored after each
+set ::saved [dict filter [tjit::configure] key -tierup -background -outline]
+set ::savedOutline $::tjit::codegen::outline
+proc restore {} {
+    tjit::configure {*}$::saved
+    set ::tjit::codegen::outline $::savedOutline
+}
+proc state {m} { dict get $::tjit::modules $m state }
+# the event loop until module m leaves state compiling (at most 30 s)
+proc settle {m} {
+    set id [after 30000 {set ::tjit::timeout 1}]
+    while {[state $m] eq "compiling" && ![info exists ::tjit::timeout]} { vwait ::tjit::modules }
+    after cancel $id
+    state $m
+}
+
+# ---------------------------------------------------------------- outlining
+
+# every arm outlined, however small: the same results as Tcl
+set ::arms {
+    set r {}
+    foreach x $xs {
+        if {$x < 0} {
+            error "negative: $x"
+        } elseif {$x == 0} {
+            lappend r zero
+            continue
+        } elseif {$x > 100} {
+            break
+        }
+        switch -- [expr {$x % 3}] {
+            0 { lappend r fizz; set n [string length $r] }
+            1 { if {[catch {expr {1 / ($x - 1)}} m]} { lappend r caught } else { lappend r $m } }
+            default { try { if {$x == 5} { return early } ; lappend r $x } on error {m} { lappend r $m } }
+        }
+    }
+    return $r
+}
+test outline-1.1 {every arm outlined: errors, catch, break, continue, return from inside} -constraints mirBackend -setup {
+    set ::tjit::codegen::outline {cold 1 arm 1 loop 1}
+} -body {
+    list [difftest ol1 {xs} - $::arms {{{1 2 3}} {{0 3 4}} {{2 -1 3}} {{7 200 3}} {{4 5 6}} {{}} {{1 0 1}}}] \
+         [regexp {cold path of JT} [tjit::dump c ::dt::ol1::ol1]]
+} -cleanup restore -result {{} 1}
+
+test outline-1.2 {nested regions, loops inside them, error lines} -constraints mirBackend -setup {
+    set ::tjit::codegen::outline {cold 1 arm 1 loop 1}
+} -body {
+    difftest ol2 {n:int k} - {
+        set acc 0
+        if {$n > 0} {
+            for {set i 0} {$i < $n} {incr i} {
+                if {$i % 2} { incr acc $i } else { incr acc -1 }
+                if {$i == $k} { set acc [expr {$acc * 2}] }
+            }
+            if {$acc > 10} {
+                set s ""
+                foreach c [split $k ""] { append s $c$c }
+                return [list big $acc $s]
+            }
+        } else {
+            set acc [expr {$k + 1}]
+        }
+        list $acc
+    } {{0 3} {5 2} {12 4} {-3 7} {6 x}}
+} -cleanup restore -result {}
+
+test outline-1.3 {-outline 0: no cold paths} -constraints mirBackend -setup {
+    tjit::configure -outline 0
+} -body {
+    namespace eval ::ol3 [list tjit::proc f {xs} $::arms]
+    list [::ol3::f {1 2 4}] [regexp {cold path of JT} [tjit::dump c ::ol3::f]]
+} -cleanup restore -result {{caught 2 0} 0}
+
+test outline-1.4 {the default: an error-only arm goes out, the rest stays} -constraints mirBackend -body {
+    namespace eval ::ol4 {
+        tjit::proc f {x:int} {
+            if {$x < 0} {
+                set m "negative value: $x"
+                append m " (expected 0 or more)"
+                set m [string toupper $m]
+                append m [string repeat . 3]
+                append m [string length $m]
+                error $m
+            }
+            expr {$x * 2}
+        }
+    }
+    set c [tjit::dump c ::ol4::f]
+    list [::ol4::f 4] [catch {::ol4::f -1} m] $m [llength [regexp -all -inline {cold path of JT} $c]]
+} -result {8 1 {NEGATIVE VALUE: -1 (EXPECTED 0 OR MORE)...42} 1}
+
+# ---------------------------------------------------------------- -tierup
+
+test tierup-1.1 {interpreted for the first calls, then compiled} -constraints mirBackend -setup {
+    tjit::configure -tierup 4
+} -body {
+    namespace eval ::tu1 {
+        tjit::proc sq {x:int} int { expr {$x * $x} }
+        tjit::proc f {x:int} int { expr {[sq $x] + 1} }
+    }
+    set r {}
+    # each call of f counts twice (f and sq)
+    foreach i {1 2 3} {
+        lappend r [::tu1::f $i] [state ::tu1] [llength [info procs ::tu1::sq]]
+    }
+    lappend r [info procs ::tu1::sq]
+} -cleanup restore -result {2 counting 1 5 compiled 0 10 compiled 0 {}}
+
+test tierup-1.2 {tjit::compile compiles at once} -constraints mirBackend -setup {
+    tjit::configure -tierup 100
+} -body {
+    namespace eval ::tu2 { tjit::proc f {x:int} int { expr {$x + 1} } }
+    tjit::compile ::tu2
+    list [state ::tu2] [::tu2::f 1]
+} -cleanup restore -result {compiled 2}
+
+test tierup-1.3 {redefinition starts counting again} -constraints mirBackend -setup {
+    tjit::configure -tierup 2
+} -body {
+    namespace eval ::tu3 { tjit::proc f {x:int} int { expr {$x + 1} } }
+    set r [list [::tu3::f 1] [::tu3::f 1] [state ::tu3]]
+    namespace eval ::tu3 { tjit::proc f {x:int} int { expr {$x + 2} } }
+    lappend r [::tu3::f 1] [state ::tu3] [::tu3::f 1] [state ::tu3]
+} -cleanup restore -result {2 2 compiled 3 counting 3 compiled}
+
+test tierup-1.4 {the commands of C functions are always compiled} -constraints libc -setup {
+    tjit::configure -tierup 50
+} -body {
+    namespace eval ::tu4 {
+        tjit::ffi::func c strlen {s:string} size_t
+        tjit::proc n {s:string} { strlen $s }
+    }
+    list [::tu4::n abcd] [state ::tu4]
+} -cleanup restore -result {4 compiled}
+
+test tierup-1.5 {bad values} -body {
+    list [catch {tjit::configure -tierup -1} m] $m [catch {tjit::configure -background maybe} m] $m
+} -result {1 {expected a count (integer >= 0) but got "-1"} 1 {expected boolean but got "maybe"}}
+
+# ---------------------------------------------------------------- -background
+
+test bg-1.1 {the first call runs interpreted while the module compiles} -constraints mirBackend -setup {
+    tjit::configure -background 1
+} -body {
+    namespace eval ::bg1 {
+        tjit::proc fib {n:int} int { if {$n < 2} { return $n }; expr {[fib [expr {$n - 1}]] + [fib [expr {$n - 2}]]} }
+    }
+    set r [list [::bg1::fib 15] [state ::bg1] [llength [info procs ::bg1::fib]]]
+    lappend r [settle ::bg1] [::bg1::fib 20] [llength [info procs ::bg1::fib]]
+} -cleanup restore -result {610 compiling 1 compiled 6765 0}
+
+test bg-1.2 {redefined while compiling: that result is dropped} -constraints mirBackend -setup {
+    tjit::configure -background 1
+} -body {
+    namespace eval ::bg2 { tjit::proc f {x:int} int { expr {$x + 1} } }
+    set r [list [::bg2::f 1] [state ::bg2]]
+    namespace eval ::bg2 { tjit::proc f {x:int} int { expr {$x + 10} } }
+    lappend r [state ::bg2] [::bg2::f 1] [settle ::bg2] [::bg2::f 1]
+} -cleanup restore -result {2 compiling stubs 11 compiled 11}
+
+test bg-1.3 {tjit::compile with -background: returns at once} -constraints mirBackend -setup {
+    tjit::configure -background 1
+} -body {
+    namespace eval ::bg3 { tjit::proc f {x:int} int { expr {$x * 3} } }
+    tjit::compile ::bg3
+    list [state ::bg3] [::bg3::f 2] [settle ::bg3] [::bg3::f 3] [dict get [tjit::report ::bg3::f] return]
+} -cleanup restore -result {compiling 6 compiled 9 int}
+
+test bg-1.4 {-tierup with -background: compiled in the background at the count} -constraints mirBackend -setup {
+    tjit::configure -tierup 2 -background 1
+} -body {
+    namespace eval ::bg4 { tjit::proc f {x:int} int { expr {$x - 1} } }
+    set r {}
+    foreach i {1 2 3} { lappend r [::bg4::f $i] [state ::bg4] }
+    lappend r [settle ::bg4] [::bg4::f 10]
+} -cleanup restore -result {0 counting 1 compiling 2 compiling compiled 9}
+
+test bg-1.5 {from the cache: binary MIR in the background} -constraints mirBackend -setup {
+    set d [file join [file tempdir jt_tier_test] cache]
+    tjit::configure -cache $d -background 1
+} -body {
+    set src {tjit::proc ::bg5::f {x:int} int { expr {$x + 5} }}
+    namespace eval ::bg5 {}
+    eval $src
+    set r [list [::bg5::f 1] [settle ::bg5]]
+    # the same module again: a hit, loaded from its MIR
+    rename ::bg5::f {}
+    eval $src
+    lappend r [::bg5::f 2] [settle ::bg5] [::bg5::f 3] [dict get [tjit::cache info] hits]
+} -cleanup {
+    tjit::configure -cache ""
+    file delete -force [file dirname $d]
+    restore
+} -result {6 compiled 7 compiled 8 1}
+
+test bg-1.6 {jtmir::compile -async: the callback, ok or error} -constraints mirBackend -body {
+    set code "[::tjit::RuntimeText]\nint JTC0(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) { Tcl_SetObjResult(interp, Tcl_NewWideIntObj(42)); return TCL_OK; }\n"
+    jtmir::compile $code -async {apply {{args} { set ::bgr $args }}}
+    vwait ::bgr
+    lassign $::bgr st h mir
+    jtmir::bind ::bg6 $h JTC0
+    jtmir::release $h
+    set r [list $st [::bg6] [expr {[string length $mir] > 0}]]
+    jtmir::compile "int bad(" -async {apply {{args} { set ::bgr $args }}}
+    vwait ::bgr
+    lappend r [lindex $::bgr 0] [string match {jtmir: compile failed*} [lindex $::bgr 1]]
+} -result {ok 42 1 error 1}
+
+cleanupTests
