@@ -2711,3 +2711,32 @@ o pacote, em cada thread que o carrega.
 chamadora (~2 s sem cache no httpd); só um acerto de cache as evita. O
 programa precisa de um laço de eventos para receber o código compilado.
 O item 4 (especulação com desotimização) segue como plano.
+
+**Fase A: perfil (2026-12-16).** `tjit::configure -profile 1` gera
+contadores no código compilado: um vetor estático `jt_prof` por módulo e
+a função exportada `JTPROF`, ligada a `::tjit::prof::p<n>` ao instalar o
+módulo. Os sites (`{fq pc kind base n}`) vão num comentário do C (`/*
+profile sites: ... */`), então valem também para o C vindo do cache;
+`-profile` entra na chave do cache. Tipos de site: `call` (entrada do
+proc), `branch` (`jumpTrue`/`jumpFalse`: não tomado, tomado), e `conv`,
+`cond`, `cmp`, `arg` (o que um `obj` continha ao ser convertido em
+número, em booleano de condição, comparado, ou passado a parâmetro
+tipado de chamada direta: inteiro, double, outro). `tjit::profile` mapeia
+pc → linha. Ainda não contados: `jumpTable` (switch) e conversões
+menos comuns (FFI, retorno de call-outs). Custo: 1,2–1,7× nos laços
+numéricos mais apertados.
+
+Uma armadilha: em Tcl 9 `Tcl_GetObjType("int")` devolve NULL (o tipo
+inteiro não é registrado por nome); o tipo vem de um
+`Tcl_NewWideIntObj(0)`.
+
+Medida que orienta a fase C (`bench/tcllib.tcl`, procs sem anotação):
+42 milhões de conversões `obj` → número, 99,9% de valores que já eram
+inteiros (41,9 M `int`, 2,8 M `double`, 33 mil strings); comparações:
+1,6 M `int`, 3,2 M `double`, 2,1 M outros. Ou seja, os valores são
+monomórficos, e a especulação "é inteiro" quase nunca falharia; o ganho
+estaria em não converter e, sobretudo, em não encaixotar o resultado de
+volta num `Tcl_Obj` novo. `bench/numeric.tcl` (tudo tipado) e
+`bench/json.tcl` (strings) não convertem nada: ali especular não daria
+nada.
+

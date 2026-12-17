@@ -114,6 +114,7 @@ Otherwise, sets options.
 | `-outline` | `1` | cold paths (arms that only raise errors, big arms of `if`/`switch` outside loops) go to C functions of their own, generated only if they run |
 | `-tierup` | `0` | `N`: a module runs as plain Tcl for its first `N` calls (of any of its procs), then is compiled; `0` compiles on the first call |
 | `-background` | `0` | `1`: a module is compiled, and all its machine code generated, in another thread; its procs run as plain Tcl until it is ready |
+| `-profile` | `0` | `1`: modules compiled from now on count calls, branches and the values they convert, for [`tjit::profile`](#tjitprofile) (slower: 1.2–1.7× in tight numeric loops) |
 
 `-tierup` and `-background` trade exactness for latency: while a module runs
 as plain Tcl (tier 0), its procs are the procs they stand for, so the type
@@ -124,6 +125,35 @@ compiles at once, whatever `-tierup` says; with `-background 1` it returns
 before the code is ready. Modules holding the commands of C functions
 (`tjit::ffi::func`) are always compiled at once. See
 [the first call](performance.md#the-first-call).
+
+## tjit::profile
+
+```
+tjit::profile procName ?-reset?
+```
+
+The counters of a procedure whose module was compiled with
+`tjit::configure -profile 1`:
+
+- `calls`: how many times it was called;
+- `branches`: for each conditional jump (`if`, loop conditions...),
+  `{line L pc P not N taken N}`;
+- `conversions`: for each place where a value is converted to a number
+  (`conv`), to a boolean for a condition (`cond`), compared with `<`, `==`...
+  (`cmp`), or passed to a typed parameter of a direct call (`arg`),
+  `{line L pc P kind K int N double N other N}`: how many times it held an
+  integer, a double, or anything else (a string, parsed there).
+
+Lines count from the first line of the body. `-reset` zeroes the counters
+of the procedure's module.
+
+```tcl
+tjit::configure -profile 1
+tjit::proc f {xs} { set s 0; foreach x $xs { if {$x > 10} { incr s $x } }; return $s }
+f {1 20 30}
+tjit::profile f
+;# calls 1 branches {{line 1 pc 17 not 2 taken 1}} conversions {...}
+```
 
 ## tjit::cache
 

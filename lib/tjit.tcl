@@ -7,6 +7,7 @@
 #   tjit::report procName
 #   tjit::tcl ?varNames? script
 #   tjit::configure ?-option ?value? ...?
+#   tjit::profile procName ?-reset?
 #   tjit::cache info|clear
 #
 # See docs/design.md.
@@ -19,7 +20,7 @@ namespace eval ::tjit {
     # then is compiled; -background 1: compiled (and all its machine code
     # generated) in another thread while it runs interpreted; -outline:
     # cold paths in functions of their own (§59)
-  variable config {-enable 1 -onfail error -opt -O2 -perfmap 0 -outline 1 -tierup 0 -background 0}
+  variable config {-enable 1 -onfail error -opt -O2 -perfmap 0 -outline 1 -tierup 0 -background 0 -profile 0}
     # the backend: libjtmir (native/, built on MIR's c2mir), next to this
     # file; without it tjit::procs run interpreted
   variable available [expr {![catch {load [file join $dir libjtmir[info sharedlibextension]] Jtmir}]}]
@@ -51,7 +52,7 @@ namespace eval ::tjit::net { namespace export recv send sendall sendfile sendtim
 # C functions of other libraries (§44-46): ::tjit::ffi::lib, func, struct...
 namespace eval ::tjit::ffi { namespace export lib func struct union callback pointer }
 namespace eval ::tjit {
-  namespace export proc compile dump configure report tcl cache memtime jit
+  namespace export proc compile dump configure report tcl cache memtime jit profile
 }
 
 proc ::tjit::proc {name arglist args} {
@@ -92,7 +93,7 @@ proc ::tjit::configure {args} {
   if {[llength $args] == 1} { return [dict get $config [lindex $args 0]] }
   foreach {k v} $args {
     if {![dict exists $config $k]} { return -code error "unknown option \"$k\": must be [join [dict keys $config] {, }]" }
-    if {$k in {-outline -background} && ![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
+    if {$k in {-outline -background -profile} && ![string is boolean -strict $v]} { return -code error "expected boolean but got \"$v\"" }
     if {$k eq "-tierup" && !([string is entier -strict $v] && $v >= 0)} { return -code error "expected a count (integer >= 0) but got \"$v\"" }
     if {$k eq "-perfmap"} {
             # /tmp/perf-PID.map for Linux perf: functions generated from now on
@@ -132,6 +133,43 @@ proc ::tjit::cache {what} {
     }
     default { return -code error "bad option \"$what\": must be info or clear" }
   }
+}
+
+# tjit::profile procName ?-reset?: the counters of a proc compiled with
+# -profile 1 (§59): calls N branches {{line L pc P not N taken N} ...}
+# conversions {{line L pc P kind conv|cond|cmp|arg int N double N other N} ...};
+# -reset zeroes the counters of its module
+proc ::tjit::profile {name args} {
+  variable registry; variable modules
+  set fq [Qualify [uplevel 1 {namespace current}] $name]
+  if {![dict exists $registry $fq]} { return -code error "\"$fq\" is not a tjit::proc" }
+  if {$args ni {{} -reset}} { return -code error {wrong # args: should be "tjit::profile procName ?-reset?"} }
+  set m [dict get $registry $fq module]
+  if {[dict get $modules $m state] ne "compiled"} { return -code error "\"$fq\" is not compiled (yet)" }
+  if {![dict exists $modules $m profcmd]} { return -code error "\"$fq\" was compiled without -profile 1" }
+  set cmd [dict get $modules $m profcmd]
+  if {$args eq "-reset"} { $cmd reset; return }
+  set counts [$cmd]
+  set bc [dict get $modules $m procs_ir $fq bc]
+  set calls 0; set branches {}; set convs {}
+  foreach site [dict get $modules $m profsites] {
+    lassign $site sfq pc kind base n
+    if {$sfq ne $fq && ![string match $fq%* $sfq]} continue
+    set c [lrange $counts $base [expr {$base + $n - 1}]]
+    if {$kind eq "call"} { incr calls [lindex $c 0]; continue }
+    set line [lindex [frontend::where $bc $pc] 0]
+    if {$kind eq "branch"} {
+      lappend branches [dict create line $line pc $pc not [lindex $c 0] taken [lindex $c 1]]
+    } else {
+      lassign $c i d o
+      lappend convs [dict create line $line pc $pc kind $kind int $i double $d other $o]
+    }
+  }
+  set byLine {apply {{a b} {
+    set d [expr {[dict get $a line] - [dict get $b line]}]
+    expr {$d ? $d : [dict get $a pc] - [dict get $b pc]}
+  }}}
+  dict create calls $calls branches [lsort -command $byLine $branches] conversions [lsort -command $byLine $convs]
 }
 
 proc ::tjit::Qualify {ns name} {
@@ -521,6 +559,16 @@ proc ::tjit::Installed {module procs h infos cdef} {
   dict for {fq P} $procs {
     Install $fq [list jtmir::bind $fq $h JTC[dict get $P idx] JTN[dict get $P idx]]
   }
+    # the counters of a profiled module (tjit::profile): ::tjit::prof::<n>
+  dict unset modules $module profcmd
+  if {[regexp {/\* profile sites: (.*?) \*/\n} [dict get $modules $module csrc] -> sites]} {
+    variable seq
+    set pc ::tjit::prof::p[incr seq]
+    catch {rename $pc {}}
+    jtmir::bind $pc $h JTPROF
+    dict set modules $module profcmd $pc
+    dict set modules $module profsites [lindex $sites 0]
+  }
   jtmir::release $h
   dict set modules $module state compiled
   dict set modules $module infos $infos
@@ -615,7 +663,7 @@ proc ::tjit::CacheKey {module procs} {
   }
   list tjit-cache 2 [Fingerprint] [info patchlevel] \
         [dict get $config -opt] $module $ps [ffi::Signature] \
-        [expr {[dict get $config -outline] ? $codegen::outline : 0}]
+        [expr {[dict get $config -outline] ? $codegen::outline : 0}] [dict get $config -profile]
 }
 proc ::tjit::CacheName {key} {
   set k [encoding convertto utf-8 $key]

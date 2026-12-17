@@ -50,7 +50,10 @@ proc startServer {port args} {
     for {set i 0} {$i < 100} {incr i} {
         if {![catch {socket 127.0.0.1 $port} s]} {
             # the first call of the compiled procedures costs: not in a test
-            puts -nonewline $s "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+            # (a kept-alive request and a closing one: the paths differ)
+            # (binary: the default translation would send \r\r\n)
+            fconfigure $s -translation binary
+            puts -nonewline $s "GET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
             flush $s; read $s; close $s
             return $pid
         }

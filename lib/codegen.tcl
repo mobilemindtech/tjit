@@ -176,7 +176,7 @@ proc ::tjit::codegen::NumOf {k v side op} {
         num    { return [list "" {*}[NumSlot $k]] }
         obj - char {
             lassign [Obj $k $v] p1 o p2
-            set pre "${p1}int _t$k; Tcl_WideInt _i$k; double _d$k; if (jt_num(interp, $o, [cstr $side], [cstr $op], &_t$k, &_i$k, &_d$k) != TCL_OK) {$p2 goto [label E_out]; }$p2 "
+            set pre "${p1}[ProfKind conv $o]int _t$k; Tcl_WideInt _i$k; double _d$k; if (jt_num(interp, $o, [cstr $side], [cstr $op], &_t$k, &_i$k, &_d$k) != TCL_OK) {$p2 goto [label E_out]; }$p2 "
             return [list $pre _t$k _i$k _d$k]
         }
     }
@@ -192,7 +192,7 @@ proc ::tjit::codegen::IntOf {k v side op} {
         }
         obj - char {
             lassign [Obj $k $v] p1 o p2
-            return [list "${p1}Tcl_WideInt _i$k; if (jt_int(interp, $o, [cstr $side], [cstr $op], &_i$k) != TCL_OK) {$p2 goto [label E_out]; }$p2 " _i$k]
+            return [list "${p1}[ProfKind conv $o]Tcl_WideInt _i$k; if (jt_int(interp, $o, [cstr $side], [cstr $op], &_i$k) != TCL_OK) {$p2 goto [label E_out]; }$p2 " _i$k]
         }
     }
     error "codegen: no integer for kind [K $v]"
@@ -463,6 +463,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     variable used {}; variable labels {}; variable ucache; variable states; variable hz {}
     variable curCatch ""
     variable curPc ""
+    variable curFq [dict get $P fq]
     variable abn
     variable tailObj {}; set tailSelf 0; set tailDefer 0
     variable curCmd ""; variable errk {}
@@ -684,7 +685,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     set dst $k1
                     if {[K $top] eq "obj"} {
                         set amt "_amt"
-                        set pre "  Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k1 $top], &_amt) != TCL_OK) goto [label E_out];\n"
+                        set pre "  [ProfKind conv [E $k1 $top]]Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k1 $top], &_amt) != TCL_OK) goto [label E_out];\n"
                         set post "  [string trim [Drops [list $k1 $top]]]\n"
                     } elseif {[K $top] eq "num"} {
                         lassign [NumSlot $k1] nt ni nd
@@ -702,9 +703,9 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     append c "  JT_ADD(_w, _w, $amt, [label E_ovf]);\n  v${v}t = 0; v${v}i = _w;[SetOk $v]\n$post  [slot $dst int] = _w;\n"
                 } elseif {$vt eq "obj"} {
                     if {[dict exists $info incrInit $pc]} {
-                        append c "  Tcl_WideInt _w = 0; if (v$v && Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
+                        append c "  [expr {[Prof conv 3] ne "" ? "if (v$v) jt_prof\[$::tjit::codegen::profN - 3 + jt_profkind(v$v)\]++; " : ""}]Tcl_WideInt _w = 0; if (v$v && Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
                     } else {
-                        append c "  Tcl_WideInt _w; if (Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
+                        append c "  [ProfKind conv v$v]Tcl_WideInt _w; if (Tcl_GetWideIntFromObj(interp, v$v, &_w) != TCL_OK) goto [label E_out];\n"
                     }
                     # in place when unshared, as Tcl (no view of it is cached)
                     if {![dict exists $ucache $v] && ![dict exists $bytesv $v]} {
@@ -814,14 +815,20 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     num    { lassign [NumSlot $k1] nt ni nd; set cond "($nt ? $nd != 0.0 : $ni != 0)" }
                     obj {
                         append c [Hz $pc [list [OE $k1 $top]]]
-                        append c "  int _b$pc; if (JT_GETBOOL(interp, [E $k1 $top], &_b$pc) != TCL_OK) goto [label E_out];\n"
+                        append c "  [ProfKind cond [E $k1 $top]]int _b$pc; if (JT_GETBOOL(interp, [E $k1 $top], &_b$pc) != TCL_OK) goto [label E_out];\n"
                         append c "  [string trim [Drops [list $k1 $top]]]\n"
                         append c [RefreshFor]
                         set cond "_b$pc"
                     }
                 }
                 if {$op eq "jumpFalse"} { set cond "!($cond)" }
-                append c "  if ($cond) [Goto $out $target]\n"
+                set pb [Prof branch 2]
+                if {$pb eq ""} {
+                    append c "  if ($cond) [Goto $out $target]\n"
+                } else {
+                    # counters: not taken, taken
+                    append c "  \{ int _pb = ($cond) != 0; jt_prof\[$pb + _pb\]++; if (_pb) [Goto $out $target] \}\n"
+                }
             }
             jumpTable {
                 set aux [lindex [dict get $bc aux] [lindex $a 0]]
@@ -1482,6 +1489,8 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
     # ---- assemble
     set np [llength [dict get $P sig params]]
     set cc "[typedProto $i $P $ret] {\n  JT_TEMPS;\n"
+    set curPc ""
+    if {[set pc0 [Prof call 1]] ne ""} { append cc "  jt_prof\[$pc0\]++;\n" }
     set declStart [string length $cc]
     # called with references (§48): taken at once, before any other call
     if {[llength [::tjit::analyze::MyRefParams $P]]} { append cc "  JtRef *_jtrf = jt_refs; jt_refs = NULL;\n" }
@@ -1663,6 +1672,34 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
         append cc $undefs
     }
     return $cc
+}
+
+# ---------------------------------------------------------------- profile
+#
+# Profiling (tjit::configure -profile 1, §59 phase A): counters in the
+# compiled code, the static array jt_prof of the module, read by its
+# function JTPROF (tjit::profile).  A site is {fq pc kind base n}: n
+# counters from base; kinds: call (1: calls of the proc), branch (2: a
+# conditional jump not taken, taken), conv, cond, cmp and arg (3: what a
+# value held before it was converted to a number, to a boolean for a
+# condition, compared (< > <= >= == !=), or passed to a typed parameter of
+# a direct call: an integer, a double, anything else -- a string to parse).
+variable ::tjit::codegen::profSites {}
+variable ::tjit::codegen::profN 0
+
+# a site of n counters at the current pc: its first index, "" when not profiling
+proc ::tjit::codegen::Prof {kind n} {
+    variable profSites; variable profN; variable curPc; variable curFq
+    if {![dict get $::tjit::config -profile]} { return "" }
+    set base $profN
+    lappend profSites [list $curFq $curPc $kind $base $n]
+    incr profN $n
+    return $base
+}
+# the statement counting what o holds (a conv or cond site), or ""
+proc ::tjit::codegen::ProfKind {kind o} {
+    set b [Prof $kind 3]
+    expr {$b eq "" ? "" : "jt_prof\[$b + jt_profkind($o)\]++; "}
 }
 
 # ---------------------------------------------------------------- cold paths
@@ -2397,6 +2434,11 @@ proc ::tjit::codegen::StrCompare {op ka a kb b} {
     }
     lassign [Obj $ka $a] pre1 oa post1
     lassign [Obj $kb $b] pre2 ob post2
+    # profile: what an operand of a comparison that may be numeric holds
+    if {$op in {lt gt le ge eq neq}} {
+        if {[K $a] eq "obj"} { append pre1 [ProfKind cmp $oa] }
+        if {[K $b] eq "obj"} { append pre2 [ProfKind cmp $ob] }
+    }
     if {$op in {eq neq streq strneq}} {
         if {[K $a] eq "char" && [K $b] eq "obj"} { set e "jt_streq_c($ob, [E $ka $a])"; set pre1 ""; set post1 "" } \
         elseif {[K $b] eq "char" && [K $a] eq "obj"} { set e "jt_streq_c($oa, [E $kb $b])"; set pre2 ""; set post2 "" } \
@@ -2483,6 +2525,8 @@ proc ::tjit::codegen::DynCompare {pc op ka a kb b} {
         lassign [Obj $kb $b] p2 ob q2
         set e "-jt_cmp_on($ob, $ta, $ia, $da)"
     }
+    if {$sa && [K $a] eq "obj"} { append p1 [ProfKind cmp $oa] }
+    if {$sb && [K $b] eq "obj"} { append p2 [ProfKind cmp $ob] }
     append c "  \{ $p1${p2}int _c = $e; if (_c == -2) _c = 2;$q1$q2$drops [slot $ka int] = [CmpResult $op _c]; \}\n"
     append c [RefreshFor]
     return $c
@@ -2881,6 +2925,7 @@ proc ::tjit::codegen::Call {target argv base infos procs {mode ""} {refs {}}} {
                             }
                         } else {
                             lassign [Obj $kk $v] p1 o p2
+                            append p1 [ProfKind arg $o]
                             set get [dict get {int {Tcl_WideInt %s; int _r%s = Tcl_GetWideIntFromObj(interp, %s, &%s);}
                                                double {double %s; int _r%s = Tcl_GetDoubleFromObj(interp, %s, &%s);}
                                                bool {Tcl_WideInt %s; int _b%s, _r%s = JT_GETBOOL(interp, %s, &_b%s); %s = _b%s;}} $dt]
@@ -3002,7 +3047,7 @@ proc ::tjit::codegen::Amount {k v} {
         return [list "Tcl_WideInt _amt; if (jt_num_int(interp, $nt, $ni, $nd, &_amt) != TCL_OK) goto [label E_out]; " _amt]
     }
     if {[K $v] eq "obj"} {
-        return [list "Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k $v], &_amt) != TCL_OK) goto [label E_out]; " _amt]
+        return [list "[ProfKind conv [E $k $v]]Tcl_WideInt _amt; if (Tcl_GetWideIntFromObj(interp, [E $k $v], &_amt) != TCL_OK) goto [label E_out]; " _amt]
     }
     return [list "" [E $k $v]]
 }
@@ -3907,6 +3952,7 @@ proc ::tjit::codegen::entry {i P ret} {
 # procs: fq -> P (with idx); infos: fq -> analysis
 proc ::tjit::codegen::module {procs infos} {
     variable lits {}; variable ulits {}; variable inlineMode
+    variable profSites {}; variable profN 0
     # specialized variants (analysis Specialize): only the typed C function
     dict for {name info} $infos {
         if {[dict exists $info vP]} { dict set procs $name [dict get $info vP] }
@@ -3974,6 +4020,21 @@ proc ::tjit::codegen::module {procs infos} {
         append h "  jt_lit\[$idx\] = Tcl_NewStringObj([cstr $text], [string length [TclUtf $text]]); Tcl_IncrRefCount(jt_lit\[$idx\]);\n"
     }
     append h "  jt_inited = 1;\n}\n\n"
+    if {[dict get $::tjit::config -profile]} {
+        # the counters (tjit::profile): a list of numbers, JTPROF's result
+        set np [expr {max($profN, 1)}]
+        append h "static Tcl_WideInt jt_prof\[$np\];\nstatic const Tcl_ObjType *jt_proft\[2\];\n"
+        append h "static int jt_profkind(Tcl_Obj *o) {\n"
+        # (Tcl 9 registers no type named "int": the type of an integer)
+        append h "  if (!jt_proft\[0\]) { Tcl_Obj *i = Tcl_NewWideIntObj(0); jt_proft\[0\] = i->typePtr; Tcl_IncrRefCount(i); Tcl_DecrRefCount(i); jt_proft\[1\] = Tcl_GetObjType(\"double\"); }\n"
+        append h "  return !o->typePtr ? 2 : o->typePtr == jt_proft\[0\] ? 0 : o->typePtr == jt_proft\[1\] ? 1 : 2;\n}\n"
+        append h "int JTPROF(void *cd, Tcl_Interp *interp, int objc, Tcl_Obj *const objv\[\]) {\n"
+        append h "  Tcl_Obj *r = Tcl_NewListObj(0, NULL); int k;\n  (void)cd; (void)objv;\n"
+        append h "  if (objc > 1) { for (k = 0; k < $profN; k++) jt_prof\[k\] = 0; return TCL_OK; }\n"
+        append h "  for (k = 0; k < $profN; k++) Tcl_ListObjAppendElement(NULL, r, Tcl_NewWideIntObj(jt_prof\[k\]));\n"
+        append h "  Tcl_SetObjResult(interp, r);\n  return TCL_OK;\n}\n\n"
+        append h "/* profile sites: [list $profSites] */\n"
+    }
     dict for {text idx} $ulits {
         set cps [lmap ch [split $text ""] {scan $ch %c}]
         if {![llength $cps]} { set cps 0 }

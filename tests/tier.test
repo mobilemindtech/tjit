@@ -7,7 +7,7 @@ set libc {libc.so.6 libc.so libSystem.B.dylib /usr/lib/libSystem.B.dylib msvcrt.
 testConstraint libc [expr {[testConstraint mirBackend] && ![catch {tjit::ffi::lib c $libc}]}]
 
 # the options these tests change, restored after each
-set ::saved [dict filter [tjit::configure] key -tierup -background -outline]
+set ::saved [dict filter [tjit::configure] key -tierup -background -outline -profile]
 set ::savedOutline $::tjit::codegen::outline
 proc restore {} {
     tjit::configure {*}$::saved
@@ -214,5 +214,49 @@ test bg-1.6 {jtmir::compile -async: the callback, ok or error} -constraints mirB
     vwait ::bgr
     lappend r [lindex $::bgr 0] [string match {jtmir: compile failed*} [lindex $::bgr 1]]
 } -result {ok 42 1 error 1}
+
+# ---------------------------------------------------------------- -profile
+
+test profile-1.1 {calls, branches, and what values held when converted} -constraints mirBackend -setup {
+    tjit::configure -profile 1
+} -body {
+    namespace eval ::pr1 {
+        tjit::proc f {xs} {
+            set s 0
+            foreach x $xs {
+                if {$x > 10} {
+                    incr s $x
+                } else {
+                    set s [expr {$s + $x * 2}]
+                }
+            }
+            return $s
+        }
+    }
+    set big [expr {40 + 2}]
+    # "7" is a string at the comparison, an integer (converted there) at *
+    list [::pr1::f [list 1 $big "7" [expr {1.5}]]] [::pr1::f {}] [tjit::profile ::pr1::f]
+} -cleanup restore -result {61.0 0 {calls 2 branches {{line 4 pc 17 not 1 taken 3}} conversions {{line 4 pc 16 kind cmp int 2 double 1 other 1} {line 5 pc 21 kind conv int 1 double 0 other 0} {line 7 pc 31 kind conv int 2 double 1 other 0}}}}
+
+test profile-1.2 {-reset; a module compiled without -profile} -constraints mirBackend -setup {
+    tjit::configure -profile 1
+} -body {
+    namespace eval ::pr2 { tjit::proc f {x:int} int { if {$x} { return 1 }; return 0 } }
+    ::pr2::f 1; ::pr2::f 0; ::pr2::f 5
+    set r [list [dict get [tjit::profile ::pr2::f] calls]]
+    tjit::profile ::pr2::f -reset
+    lappend r [tjit::profile ::pr2::f]
+    tjit::configure -profile 0
+    namespace eval ::pr3 { tjit::proc f {x:int} int { expr {$x} } }
+    ::pr3::f 1
+    lappend r [catch {tjit::profile ::pr3::f} m] $m
+} -cleanup restore -result {3 {calls 0 branches {{line 1 pc 3 not 0 taken 0}} conversions {}} 1 {"::pr3::f" was compiled without -profile 1}}
+
+test profile-1.3 {profiled and outlined code: the same results as Tcl} -constraints mirBackend -setup {
+    tjit::configure -profile 1
+    set ::tjit::codegen::outline {cold 1 arm 1 loop 1}
+} -body {
+    difftest pr4 {xs} - $::arms {{{1 2 3}} {{0 3 4}} {{2 -1 3}} {{7 200 3}} {{4 5 6}} {{}}}
+} -cleanup restore -result {}
 
 cleanupTests

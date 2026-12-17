@@ -118,6 +118,16 @@ as plain Tcl, its type annotations are not enforced (see
 
 ## Profiling
 
+### Counters in compiled code
+
+`tjit::configure -profile 1` compiles modules with counters, read with
+[`tjit::profile`](reference.md#tjitprofile): calls, how often each
+branch is taken, and what values held where they are converted to numbers
+(an integer already, a double, or a string to parse). It shows the hot
+branches, and the places where untyped values cost a conversion.
+
+### perf
+
 With `tjit::configure -perfmap 1` (or `JT_PERFMAP=1` in the environment),
 each function the backend generates is listed in `/tmp/perf-PID.map`,
 the file Linux `perf` reads for JIT code. Profiles then name compiled

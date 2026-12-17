@@ -16,6 +16,10 @@
     5 ms with `-background 1`;
   - `JT_CONFIG`: options of `tjit::configure` from the environment, in
     every thread that loads the package.
+- `tjit::configure -profile 1` and `tjit::profile procName ?-reset?`:
+  counters in compiled code (calls, branches taken, what values held where
+  they are converted to numbers), the first step towards profile-guided
+  compilation (design §59).
 - `vec bytes VEC ?FIRST? ?LAST?`: the bytes of a range of elements, as
   `lrange` (a field of a receive buffer, without copying the rest);
   compiled to a direct call.
