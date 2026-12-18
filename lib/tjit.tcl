@@ -47,7 +47,7 @@ foreach f {signature frontend analyze codegen ffi record} {
 namespace eval ::tjit::la {}   ;# private arrays of local arrays (§23)
 # typed vectors (§53): ::tjit::data::vec, a command of libjtmir
 # and records (§60): ::tjit::data::record (lib/record.tcl)
-namespace eval ::tjit::data { namespace export vec record }
+namespace eval ::tjit::data { namespace export vec record recordname }
 # sockets (§55): ::tjit::net::recv/send/sendall/sendfile, commands of libjtmir
 namespace eval ::tjit::net { namespace export recv send sendall sendfile sendtimeout fd }
 # C functions of other libraries (§44-46): ::tjit::ffi::lib, func, struct...

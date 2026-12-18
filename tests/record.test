@@ -62,6 +62,19 @@ test record-1.7 {the command without libjtmir gives the same answers} record {
     }
     set bad
 } {}
+test record-1.9 {recordname: a name as a command name, from a namespace or the caller's} record {
+    namespace eval ::rn { ::tjit::data::record Loc {x:int}; proc f {} { ::tjit::data::recordname Loc } }
+    namespace eval ::rn2 { namespace import ::tjit::data::recordname; namespace eval sub {} }
+    proc ::rn::notrec {} {}
+    namespace eval ::rn { namespace export Loc }
+    namespace eval ::rn3 { namespace import ::rn::Loc }
+    interp alias {} ::rnAlias {} ::Point
+    list [::tjit::data::recordname Loc ::rn3] [::tjit::data::recordname rnAlias] [::tjit::data::recordname Point] [::tjit::data::recordname ::Point] [::rn::f] \
+        [::tjit::data::recordname Loc] [::tjit::data::recordname Loc ::rn] [::tjit::data::recordname Loc rn] \
+        [::tjit::data::recordname Point ::rn] [::tjit::data::recordname notrec ::rn] \
+        [::tjit::data::recordname nope] [namespace eval ::rn2::sub { ::rn2::recordname Point }] \
+        [err {::tjit::data::recordname a b c}]
+} {::rn::Loc {} ::Point ::Point ::rn::Loc {} ::rn::Loc ::rn::Loc ::Point {} {} ::Point {1 {wrong # args: should be "tjit::data::recordname name ?namespace?"} {TCL WRONGARGS}}}
 test record-1.8 {schema: the fields, their types and defaults as written} record {
     namespace eval ::sch { ::tjit::data::record Seg {a:::Point {b:Point {x 1 y 2}} {w:double 1}} }
     list [Point schema] [Item schema] [Shape schema] [::sch::Seg schema] [err {Point schema x}]

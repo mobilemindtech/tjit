@@ -236,11 +236,13 @@ backend's library.
 tjit::data::record NAME {field:type | {field:type default} ...}
 NAME new ?field value ...? | NAME from DICT | NAME fields | NAME is VALUE
 NAME schema
+tjit::data::recordname NAME ?NAMESPACE?
 ```
 
 Defines a dict with fixed, typed fields, kept in a C array, and the type
 `NAME` for `tjit::proc` signatures. `dict get`, `dict set` and the other
 `dict` commands on values known to be records compile to direct accesses.
+`recordname` gives the record a name means, fully qualified, or `""`.
 See [Typed records](records.md).
 
 ## tjit::net

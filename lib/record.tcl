@@ -14,6 +14,12 @@
 #                                order declared; the type of a record
 #                                field is the record's qualified name
 #
+#   tjit::data::recordname NAME ?NAMESPACE?
+#
+# the record a name means (fully qualified), looked up as a command name
+# from NAMESPACE (the caller's by default), or "": for code that takes
+# record names, such as a serializer.
+#
 # A record is a dict, as a string; its internal representation is a C array
 # of fields (rt_impl.c, "tjit.record").  NAME is also a type of tjit::proc
 # signatures (p:NAME, and the return type): `dict get $p field` and `dict
@@ -47,6 +53,18 @@ namespace eval ::tjit::data {}
 proc ::tjit::data::record {name fields} {
     set ns [uplevel 1 {namespace current}]
     ::tjit::rec::Define $name $fields $ns
+}
+
+# tjit::data::recordname NAME ?NAMESPACE?: the fully qualified name of the
+# record NAME means, looked up as a command name is (in NAMESPACE, by
+# default the caller's, then in the global one), or "" if it is no record
+proc ::tjit::data::recordname {name args} {
+    if {[llength $args] > 1} {
+        return -code error -errorcode {TCL WRONGARGS} "wrong # args: should be \"tjit::data::recordname name ?namespace?\""
+    }
+    set ns [expr {[llength $args] ? [lindex $args 0] : [uplevel 1 {namespace current}]}]
+    if {![string match ::* $ns]} { set ns ::$ns }
+    ::tjit::rec::Resolve $name [expr {$ns eq "::" ? "::" : [string trimright $ns :]}]
 }
 
 proc ::tjit::rec::Define {name fields ns} {

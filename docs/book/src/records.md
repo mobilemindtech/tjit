@@ -69,6 +69,18 @@ Body schema
 ;# {name string} {pos ::Point} {mass double 1} {tags list {}}
 ```
 
+`tjit::data::recordname NAME ?NAMESPACE?` tells such code which record a
+name means: its fully qualified name, looked up as a command name is (in
+`NAMESPACE`, by default the caller's, then in the global one), or `""` when
+it is not a record. A record imported with `namespace import` gives its
+own name; an `interp alias` of one is not a record.
+
+```tcl
+tjit::data::recordname Point          ;# ::Point
+tjit::data::recordname Point ::geo    ;# ::geo::Point, or else ::Point
+tjit::data::recordname lindex         ;# ""
+```
+
 ## What is compiled
 
 A value is known to be a record when it comes from a parameter or a result
