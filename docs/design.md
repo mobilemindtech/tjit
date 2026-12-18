@@ -2790,6 +2790,13 @@ proc comum.
   `tailcall` e callbacks.
 - **Divergências do dict**, documentadas em `records.md`: campos tipados e
   fixos, e a ordem da string depois de uma mudança.
+- **`NAME schema`**: a definição, `{campo tipo ?default?}` por campo na
+  ordem declarada (o tipo de um campo record é o nome qualificado dele, o
+  default como foi escrito), para código que trabalha a partir dela: o
+  sjson deriva dela o template JSON de um record. `JtRecField` guarda o
+  tipo declarado (`type`), então o comando responde da definição em C, como
+  `fields`, sem passar pelo registro Tcl; o código gerado não lê
+  `JtRecField`, e a chave do cache inclui o `rt.h`.
 
 Uma armadilha: na primeira versão `curRec` não era guardado entre as
 rodadas. O resultado era o mesmo, mas toda rodada "mudava" e o ponto fixo
