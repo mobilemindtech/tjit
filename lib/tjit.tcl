@@ -332,6 +332,22 @@ proc ::tjit::JitRestore {fq def} {
 namespace eval ::tjit::rt {}
 proc ::tjit::rt::strmap {from to s} { ::string map [::list $from $to] $s }
 proc ::tjit::rt::listConcat {a b} { ::list {*}$a {*}$b }
+# arithSeries MASK (Tcl 9.1, lseq): from to step count, only those of the
+# bits of MASK (1 from, 2 to, 4 step, 8 count) given; one command per MASK
+proc ::tjit::rt::ArithSeries {mask from to step count} {
+  set a {}
+  if {$mask & 1} { lappend a $from }
+  if {$mask & 2} { lappend a to $to }
+  if {$mask & 8} { if {$mask & 1} { lappend a count }; lappend a $count }
+  if {$mask & 4} { lappend a by $step }
+  ::lseq {*}$a
+}
+apply {{} {
+  for {set m 0} {$m < 16} {incr m} {
+    proc ::tjit::rt::arithSeries$m {from to step count} \
+      "::tjit::rt::ArithSeries $m \$from \$to \$step \$count"
+  }
+}}
 # info level / info level N, called directly from the compiled code (no
 # frame of their own in between): the tjit::proc's level is the current one
 proc ::tjit::rt::level {} { ::info level }

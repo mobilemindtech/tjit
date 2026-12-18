@@ -2810,3 +2810,35 @@ compilado 255, Tcl 237); ler e escrever dois campos 8 ns (500, 430); criar
 evitá-las quando o record não sai da função (análise de escape) fica para
 depois, assim como campos de largura menor e a passagem de um record como
 struct para a FFI.
+
+## 61. Tcl 9.1 de novo
+
+O CI testava o 9.1.0, mas o build falhava nele, e as
+diferenças do bytecode passaram despercebidas. O que mudou:
+
+- **`Tcl_GetString`** é só uma macro no 9.1 (`Tcl_GetStringFromObj(o,
+  NULL)`), fora da tabela de stubs: o `gen_rt_tcl` não achava o protótipo.
+  O código gerado chama `Tcl_GetStringFromObj` direto, que existe nas duas.
+- **Re-raise de um erro capturado.** O 9.1 compila `dict merge`/`dict for`
+  com o dict na pilha durante o `beginCatch`; o handler é `pushReturnOpts;
+  pushResult; ...; returnStk`, e o `returnStk` nunca segue (a exceção
+  capturada nunca tem código ok). A análise seguia para a instrução seguinte
+  com a pilha do handler, um a mais que o caminho normal: "inconsistent
+  stack depth at merge". No 9.0 a pilha estava vazia ali e as profundidades
+  coincidiam por acaso. O valor de `pushReturnOpts` leva o atributo `opts`;
+  um `returnStk` com ele não tem sucessor (análise) e não cai na próxima
+  instrução (codegen, que vai a `E_out` se o impossível acontecer).
+- **Faixa de loop em volta do re-raise.** Para um `break`/`continue`
+  relançado chegar ao loop de fora, o 9.1 põe uma faixa de loop só sobre o
+  `returnStk`. A profundidade do loop vinha da pilha no início da faixa, que
+  aí inclui as opções e o valor que o próprio `returnStk` tira
+  (`LoopDepth`: menos 2 quando a faixa começa nele).
+- **`dictRemove` e `arithSeries`** (`dict remove`, `lseq`) rodam como os
+  comandos, como `dictPut` (`Fallback`). `arithSeries` tem uma máscara de
+  quais de from/to/step/count valem; há um comando por máscara
+  (`::tjit::rt::arithSeriesN`), que remonta o `lseq`, com as mesmas
+  mensagens de erro.
+- **Testes**: os offsets do bytecode mudaram (o 9.1 usa só as formas de 4
+  bytes), e o `tjit::profile` os mostra; os testes comparam sem eles. A
+  mensagem e o errorCode do Tcl para `dict incr` de uma lista mudam entre
+  9.0.0, 9.0.2, 9.0.4 e 9.1 (`record-3.6`).

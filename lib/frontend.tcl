@@ -12,6 +12,8 @@ namespace eval ::tjit::frontend {
     # is reported as outside the subset.  9.1 renamed the 4-byte forms
     # (push4 -> push), which the suffix normalisation already covers, and
     # added isEmpty, jumpTableNum, errorPrefixEq and uplevel; swap becomes reverse 2.
+    # dictPut, dictRemove and arithSeries (lseq) run as commands
+    # (analyze::Fallback).
     variable supported90 {
         push loadScalar storeScalar incrScalarImm incrScalar pop dup over reverse nop
         startCommand jump jumpTrue jumpFalse jumpTable done returnImm invokeStk

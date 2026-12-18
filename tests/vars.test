@@ -746,6 +746,13 @@ test dict-3.7 {dict merge, dict filter by key, value and script} -body {
     } {{{a 1 ab 2 b 3} 1} {{} 0} {{a 1 b} 0} {{a x} 0}}
 } -result {}
 
+test dict-3.7.1 {dict remove and lseq (Tcl 9.1 bytecodes dictRemove and arithSeries)} -body {
+    difftest dd371 {d n} - {
+        list [dict remove $d a] [dict remove $d a zz b] [dict remove $d] \
+            [lseq 1 $n] [lseq 1 to $n by 2] [lseq $n count 3] [lseq $n] [lseq $n by 2] [lseq 0 $n 2]
+    } {{{a 1 b 2 c 3} 4} {{} 0} {{a 1} -1} {{a 1 b} 2} {{a 1} x}}
+} -result {}
+
 test dict-3.8 {dict set/unset/incr/lappend/append/update through upvar and global} -body {
     both {variable g {k 1}} {n} {
         upvar 1 $n d

@@ -899,7 +899,7 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                 if {[lindex $rg 0] eq "loop"} {
                     set e [lindex [dict get $bc exceptions] [lindex $rg 1]]
                     # unwound to the loop's depth: the entries above dropped
-                    set d [llength [lindex [dict get $states [dict get $e from]] 0]]
+                    set d [::tjit::analyze::LoopDepth $states $e $pc]
                     set pout [lrange $out 0 $d-1]
                     set dl {}
                     for {set kk $d} {$kk < $k2} {incr kk} { lappend dl $kk [lindex $out $kk] }
@@ -917,7 +917,13 @@ proc ::tjit::codegen::proc1 {i P info infos procs} {
                     void { append c "    if (_c == 2) \{ Tcl_DecrRefCount(_v); goto [label Q_ok]; \}\n" }
                     default { append c "    if (_c == 2) \{ Tcl_DecrRefCount(_v); jt_err_retkind(interp); goto [label E_out]; \}\n" }
                 }
-                append c "    [slot $k2 obj] = _v; \}\n"
+                if {[::tjit::analyze::Rethrow $stack]} {
+                    # a re-raise never goes on (analysis returnStk)
+                    append c "    Tcl_DecrRefCount(_v); goto [label E_out]; \}\n"
+                    set fall 0
+                } else {
+                    append c "    [slot $k2 obj] = _v; \}\n"
+                }
             }
             dictUnset {
                 append c [DictOpC $op $a $stack $P]
@@ -4245,7 +4251,7 @@ proc ::tjit::codegen::DictWithC {op a stack P bc} {
         incr j
     }
     # a qualified name: read as is
-    append c "        default: \{ const char *_s = Tcl_GetString(_k); if (_s\[0\] == ':' && _s\[1\] == ':') _x = Tcl_ObjGetVar2(interp, _k, NULL, 0); else "
+    append c "        default: \{ const char *_s = Tcl_GetStringFromObj(_k, NULL); if (_s\[0\] == ':' && _s\[1\] == ':') _x = Tcl_ObjGetVar2(interp, _k, NULL, 0); else "
     append c [expr {$dynProc ? "_x = jt_dyn_get(_jtdyn, _k); \}\n" : "continue; \}\n"}]
     append c "        \}\n        jt_dw_put(_lf, _k, _x);\n      \}\n"
     append c "      _rc = jt_dw_end(interp, *_dp, $o1, _lf);\n"

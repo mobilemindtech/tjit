@@ -154,8 +154,10 @@ test record-3.6 {dict incr, lappend, append} record {
         return $i
     }
     set v {id 1 name n tags {} opts {} on 0}
-    list [r36 $v id] [err {r36 $v tags}] [err {r36 $v zz}] [err {r36 $v on}] $v
-} {{id 13 name nxyid tags {a {b c}} opts {} on 0} {1 {expected integer but got a list} NONE} {1 {record ::Item has no field "zz"} {TJIT RECORD FIELD zz}} {1 {dict incr: field "on" of record ::Item is a bool} {TJIT RECORD TYPE}} {id 1 name n tags {} opts {} on 0}}
+    # the message and code of Tcl's error for a list change between versions
+    list [r36 $v id] [string match {1 {expected integer but got *} *} [err {r36 $v tags}]] \
+        [err {r36 $v zz}] [err {r36 $v on}] $v
+} {{id 13 name nxyid tags {a {b c}} opts {} on 0} 1 {1 {record ::Item has no field "zz"} {TJIT RECORD FIELD zz}} {1 {dict incr: field "on" of record ::Item is a bool} {TJIT RECORD TYPE}} {id 1 name n tags {} opts {} on 0}}
 test record-3.7 {dict set with keys known at run time, and into a dict field} record {
     tjit::proc r37 {i:Item k v} { dict set i $k $v; dict set i opts $k $v; dict set i opts a b 1; return $i }
     set v {id 1 name n tags {} opts {} on 0}

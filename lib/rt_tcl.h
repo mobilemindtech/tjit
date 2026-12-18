@@ -81,7 +81,6 @@ extern int Tcl_GetDoubleFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, double *dou
 extern Tcl_Obj * Tcl_GetObjResult(Tcl_Interp *interp);
 extern const Tcl_ObjType * Tcl_GetObjType(const char *typeName);
 extern Tcl_Obj * Tcl_GetReturnOptions(Tcl_Interp *interp, int result);
-extern char * Tcl_GetString(Tcl_Obj *objPtr);
 extern char * Tcl_GetStringFromObj(Tcl_Obj *objPtr, Tcl_Size *lengthPtr);
 extern Tcl_UniChar * Tcl_GetUnicodeFromObj(Tcl_Obj *objPtr, Tcl_Size *lengthPtr);
 extern int Tcl_GetWideIntFromObj(Tcl_Interp *interp, Tcl_Obj *objPtr, Tcl_WideInt *widePtr);

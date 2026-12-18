@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Tcl 9.1 again: the library builds (generated code no longer calls
+  `Tcl_GetString`, a macro in 9.1), and procedures with `dict merge`,
+  `dict for`, `dict remove` and `lseq` compile (re-raising a caught error
+  never goes on; the loop range 9.1 puts around it; the `dictRemove` and
+  `arithSeries` bytecodes). Tests no longer depend on bytecode offsets or
+  on the wording of Tcl's errors (design §61).
 - `tjit::data::record NAME {field:type ...}`: typed records (design §60).
   A record is a dict with fixed fields kept in a C array, and `NAME` a type
   for `tjit::proc` signatures. On values known to be records, `dict get`,

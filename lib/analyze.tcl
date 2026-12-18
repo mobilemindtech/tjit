@@ -61,6 +61,8 @@ proc ::tjit::analyze::Fallback {op a} {
         dictExists   { list [expr {[lindex $a 0] + 1}] ::tcl::dict::exists int }
         dictGetDef   { list [expr {[lindex $a 0] + 2}] ::tcl::dict::getdef obj }
         dictPut      { list 3 ::tcl::dict::replace obj }
+        dictRemove   { list 2 ::tcl::dict::remove obj }
+        arithSeries  { list 4 ${rt}::arithSeries[lindex $a 0] obj }
         lreplace {
             switch -- [lindex $a 1] {
                 1 { list [lindex $a 0] ::lreplace obj }
@@ -188,6 +190,21 @@ proc ::tjit::analyze::CatchAt {bc pc} {
         incr i
     }
     return $best
+}
+
+# does a returnStk with this stack re-raise a caught exception (its options
+# from pushReturnOpts)?
+proc ::tjit::analyze::Rethrow {stack} {
+    expr {[A [lindex $stack end-1] opts] eq "1"}
+}
+
+# the stack depth of the loop of exception range e, for a returnStk at pc
+# whose break/continue goes to its targets: the depth where the range
+# starts, less the options and value when the range is the returnStk
+# itself (Tcl 9.1 wraps a re-raise in a loop range of its own)
+proc ::tjit::analyze::LoopDepth {states e pc} {
+    set d [llength [lindex [dict get $states [dict get $e from]] 0]]
+    expr {[dict get $e from] == $pc ? $d - 2 : $d}
 }
 
 # the innermost exception range around pc: {catch|loop index} or ""
@@ -1270,7 +1287,12 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 lappend succ $t
             }
             endCatch { }
-            pushResult - pushReturnOpts { lappend stack [V obj] }
+            pushResult { lappend stack [V obj] }
+            pushReturnOpts {
+                # the options of the exception being handled: a returnStk
+                # given them re-raises it (Rethrow)
+                lappend stack [V obj opts 1]
+            }
             pushReturnCode { lappend stack [V int] }
             break - continue {
                 # only inside a catch: caught as code 3 / 4
@@ -1290,6 +1312,10 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                 # the options and the value popped
                 needStr $P $pc $top "return options"; needStr $P $pc [lindex $stack end-1] "return value"
                 set pstack [lrange $stack 0 end-2]
+                # re-raising a caught exception never goes on: its code is
+                # not ok (Tcl 9.1 leaves values on the stack below, so the
+                # next instruction would see another depth)
+                if {[Rethrow $stack]} { set succ {} }
                 set stack [lreplace $stack end-1 end [V obj]]
                 lappend rets obj
                 set r [RangeAt $bc $pc]
@@ -1297,7 +1323,7 @@ proc ::tjit::analyze::once {P localT registry retTypes} {
                     set e [lindex [dict get $bc exceptions] [lindex $r 1]]
                     # Tcl unwinds the stack to the loop's depth
                     if {![dict exists $states [dict get $e from]]} { Err $P $pc "return -options inside a loop entered elsewhere" }
-                    set d [llength [lindex [dict get $states [dict get $e from]] 0]]
+                    set d [LoopDepth $states $e $pc]
                     if {[llength $pstack] < $d} { Err $P $pc "inconsistent stack depth at return -options" }
                     set pstack [lrange $pstack 0 $d-1]
                     foreach t [list [dict get $e break] [dict get $e continue]] {
