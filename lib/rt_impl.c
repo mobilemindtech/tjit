@@ -3660,10 +3660,13 @@ JT_FN const JtRecDef *jt_rec_def(const char *sig) {
         x->def = fn > 2 ? strcpy((char *)Tcl_Alloc(strlen(f[2]) + 1), f[2]) : NULL;
         x->sub = NULL;
         for (k = 0; jt_rec_types[k] && strcmp(jt_rec_types[k], f[1]) != 0; k++) {}
-        if (jt_rec_types[k]) x->kind = jt_rec_kinds[k];
-        else {
+        if (jt_rec_types[k]) {
+            x->kind = jt_rec_kinds[k];
+            x->type = jt_rec_types[k];
+        } else {
             x->kind = JT_R_OBJ;
             if (!(x->sub = jt_rec_def(f[1]))) return NULL;
+            x->type = x->sub->name;
         }
         Tcl_Free((char *)f);
     }
@@ -3963,10 +3966,10 @@ JT_FN int jt_rec_opv(Tcl_Interp *interp, Tcl_Obj **vp, const JtRecDef *d, int op
 }
 
 /* the command of a record type: NAME new ?field value ...?, NAME from
- * DICT, NAME fields, NAME is VALUE */
+ * DICT, NAME fields, NAME is VALUE, NAME schema */
 static int jt_rec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
-    static const char *const subs[] = { "new", "from", "fields", "is", NULL };
-    enum { R_NEW, R_FROM, R_FIELDS, R_IS };
+    static const char *const subs[] = { "new", "from", "fields", "is", "schema", NULL };
+    enum { R_NEW, R_FROM, R_FIELDS, R_IS, R_SCHEMA };
     const JtRecDef *d = (const JtRecDef *)cd;
     Tcl_Obj *o, *r;
     int sub, i;
@@ -3992,6 +3995,20 @@ static int jt_rec_cmd(void *cd, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *cons
         r = Tcl_NewListObj(0, NULL);
         Tcl_IncrRefCount(r);
         for (i = 0; i < d->n; i++) Tcl_ListObjAppendElement(NULL, r, Tcl_NewStringObj(d->f[i].name, d->f[i].len));
+        break;
+    case R_SCHEMA:
+        /* {field type ?default?} per field, in the order declared */
+        if (objc != 2) { Tcl_WrongNumArgs(interp, 2, objv, NULL); return TCL_ERROR; }
+        r = Tcl_NewListObj(0, NULL);
+        Tcl_IncrRefCount(r);
+        for (i = 0; i < d->n; i++) {
+            const JtRecField *f = &d->f[i];
+            Tcl_Obj *e[3];
+            e[0] = Tcl_NewStringObj(f->name, f->len);
+            e[1] = Tcl_NewStringObj(f->type, -1);
+            if (f->def) e[2] = Tcl_NewStringObj(f->def, -1);
+            Tcl_ListObjAppendElement(NULL, r, Tcl_NewListObj(f->def ? 3 : 2, e));
+        }
         break;
     default:
         if (objc != 3) { Tcl_WrongNumArgs(interp, 2, objv, "value"); return TCL_ERROR; }

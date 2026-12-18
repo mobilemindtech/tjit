@@ -520,6 +520,8 @@ typedef struct JtRecField {
     const char *name; Tcl_Size len;
     int kind;                       /* JT_R_* */
     const struct JtRecDef *sub;     /* a record field: its definition */
+    const char *type;               /* the declared type (int .. obj), or
+                                     * the name of the record of sub */
     const char *def;                /* default value, or NULL */
 } JtRecField;
 typedef struct JtRecDef { const char *name; int n; JtRecField f[1]; } JtRecDef;

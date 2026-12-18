@@ -43,7 +43,7 @@ test record-1.4 {a record is a dict to Tcl} record {
 test record-1.5 {errors of new and from} record {
     list [err {Point new x 1}] [err {Point new x 1 y 2 z 3}] [err {Point new x 1 y a}] \
         [err {Item new id 1.5}] [err {Point from {a b c}}] [err {Point new x}] [err {Point foo}]
-} {{1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}} {1 {record ::Point has no field "z"} {TJIT RECORD FIELD z}} {1 {expected floating-point number but got "a"} {TCL VALUE NUMBER}} {1 {expected integer but got "1.5"} {TCL VALUE NUMBER}} {1 {expected a record ::Point (a dict of its fields) but got "a b c"} {TJIT RECORD VALUE}} {1 {wrong # args: should be "Point new ?field value ...?"} {TCL WRONGARGS}} {1 {bad subcommand "foo": must be new, from, fields, or is} {TCL LOOKUP INDEX subcommand foo}}}
+} {{1 {record ::Point: missing field "y"} {TJIT RECORD FIELD y}} {1 {record ::Point has no field "z"} {TJIT RECORD FIELD z}} {1 {expected floating-point number but got "a"} {TCL VALUE NUMBER}} {1 {expected integer but got "1.5"} {TCL VALUE NUMBER}} {1 {expected a record ::Point (a dict of its fields) but got "a b c"} {TJIT RECORD VALUE}} {1 {wrong # args: should be "Point new ?field value ...?"} {TCL WRONGARGS}} {1 {bad subcommand "foo": must be new, from, fields, is, or schema} {TCL LOOKUP INDEX subcommand foo}}}
 test record-1.6 {errors of the definition} record {
     list [err {record R {}}] [err {record R {x}}] [err {record R {x:int x:int}}] \
         [err {record R {x:foo}}] [err {record R {{x:int a}}}] [err {record R {r:R}}] [err {record ::nons::R {x:int}}]
@@ -53,6 +53,7 @@ test record-1.7 {the command without libjtmir gives the same answers} record {
     foreach c {
         {Point new y 2 x 1} {Item new id 0x10 on yes} {Shape from {n 3}} {Item fields}
         {Point is {x 1 y 2}} {Point is {x 1}} {Point new x 1} {Point new x 1 y 2 z 3} {Point from "a \{"}
+        {Point schema} {Item schema} {Shape schema}
     } {
         set a [catch {{*}$c} ra oa]
         set b [catch {::tjit::rec::Fallback ::[lindex $c 0] {*}[lrange $c 1 end]} rb ob]
@@ -60,6 +61,10 @@ test record-1.7 {the command without libjtmir gives the same answers} record {
     }
     set bad
 } {}
+test record-1.8 {schema: the fields, their types and defaults as written} record {
+    namespace eval ::sch { ::tjit::data::record Seg {a:::Point {b:Point {x 1 y 2}} {w:double 1}} }
+    list [Point schema] [Item schema] [Shape schema] [::sch::Seg schema] [err {Point schema x}]
+} {{{x double} {y double}} {{id int} {name string {}} {tags list {}} {opts dict {}} {on bool no}} {{label string none} {at ::Point {x 0 y 0}} {n int 0}} {{a ::Point} {b ::Point {x 1 y 2}} {w double 1}} {1 {wrong # args: should be "Point schema"} {TCL WRONGARGS}}}
 
 # ---- compiled: reading
 

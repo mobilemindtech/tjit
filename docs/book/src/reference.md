@@ -235,6 +235,7 @@ backend's library.
 ```
 tjit::data::record NAME {field:type | {field:type default} ...}
 NAME new ?field value ...? | NAME from DICT | NAME fields | NAME is VALUE
+NAME schema
 ```
 
 Defines a dict with fixed, typed fields, kept in a C array, and the type

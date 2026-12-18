@@ -10,6 +10,9 @@
 #   NAME fields                  the field names
 #   NAME is VALUE                whether VALUE is a dict of exactly the
 #                                fields, each of its type
+#   NAME schema                  {field type ?default?} per field, in the
+#                                order declared; the type of a record
+#                                field is the record's qualified name
 #
 # A record is a dict, as a string; its internal representation is a C array
 # of fields (rt_impl.c, "tjit.record").  NAME is also a type of tjit::proc
@@ -209,10 +212,17 @@ proc ::tjit::rec::Fallback {fq sub args} {
             Read $fq [lindex $args 0] 1
         }
         fields { lmap f [dict get $records $fq] { lindex $f 0 } }
+        schema {
+            if {[llength $args]} { return -code error "wrong # args: should be \"$fq schema\"" }
+            lmap f [dict get $records $fq] {
+                lassign $f fn type has def
+                expr {$has ? [list $fn $type $def] : [list $fn $type]}
+            }
+        }
         is {
             if {[llength $args] != 1} { return -code error "wrong # args: should be \"$fq is value\"" }
             expr {![catch {Read $fq [lindex $args 0] 0}]}
         }
-        default { return -code error "bad subcommand \"$sub\": must be new, from, fields, or is" }
+        default { return -code error "bad subcommand \"$sub\": must be new, from, fields, is, or schema" }
     }
 }

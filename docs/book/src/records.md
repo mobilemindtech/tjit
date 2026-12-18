@@ -41,6 +41,8 @@ NAME from DICT                the same, from a dict; a record is returned
 NAME fields                   the field names
 NAME is VALUE                 1 if VALUE is a dict of exactly the fields,
                               each of its type
+NAME schema                   the definition: {field type ?default?} per
+                              field, in the order declared
 ```
 
 ```tcl
@@ -57,6 +59,15 @@ record or any dict with exactly the fields; another value is an error
 
 Defining a record again with other fields recompiles the procedures that
 use records.
+
+`schema` is for code that works from the definition, such as a
+serializer. The type of a record field is the record's qualified name,
+itself a record command, and a default is given as it was written:
+
+```tcl
+Body schema
+;# {name string} {pos ::Point} {mass double 1} {tags list {}}
+```
 
 ## What is compiled
 

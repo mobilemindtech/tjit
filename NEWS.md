@@ -7,7 +7,8 @@
   for `tjit::proc` signatures. On values known to be records, `dict get`,
   `dict set`, `dict incr` and `dict exists` of a field are direct accesses
   (two fields read and added: 6 ns, 255 ns on a dict), also through nested
-  records; `NAME new` is built inline.
+  records; `NAME new` is built inline. `NAME schema` gives the definition
+  (`{field type ?default?}` per field) to code that works from it.
 - The first call of a large compiled procedure no longer has to wait for
   its machine code (design §59):
   - cold paths (arms of `if`/`switch` that only raise errors, and big arms
