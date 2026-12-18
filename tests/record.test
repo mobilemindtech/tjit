@@ -4,7 +4,8 @@
 source [file join [file dirname [file normalize [info script]]] common.tcl]
 
 testConstraint record [llength [info commands ::jtmir::record]]
-testConstraint memtime [expr {![catch {tjit::memtime {set x 1}}]}]
+# allocation counts (not on Windows, where memtime gives only the time)
+testConstraint memtime [expr {![catch {tjit::memtime {set x 1}} m] && [dict exists $m allocs]}]
 testConstraint thread [expr {![catch {package require Thread}]}]
 namespace import ::tjit::data::record ::tjit::data::vec
 
